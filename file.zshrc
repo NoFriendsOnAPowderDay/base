@@ -13,7 +13,7 @@ typeset -ga ZSH_PARTS=(
 # gh_src_all part [part ...] — fetch all at once, then syntax-check and source in order.
 # No `emulate -L` here on purpose: it would undo any setopt the parts make.
 gh_src_all(){
-  local _g_base="/repos/beardedbaby1010/Zsh/contents" _g_ref=${GH_SRC_REF:-main}
+  local _g_base="/repos/NoFriendsOnAPowderDay/base/contents" _g_ref=${GH_SRC_REF:-main}
   local _g_tmp _g_f _g_rc=0
   local -i _g_i=0
   _g_tmp=$(mktemp -d /tmp/gh_src_all.XXXXXX) || return 1
