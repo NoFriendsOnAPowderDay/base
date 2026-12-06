@@ -1358,7 +1358,7 @@ v3(){
           qte && CH
           mkdir -p "$jd"
           export GETEL_SCROLL=1 
-          read "tu_tag?Tag to crawl (e.g. dmitry averyanov): "
+          read "tu_tag?Tag to crawl (e.g. firstname lastname): "
           [[ -z "$tu_tag" ]] && {
             echo "No tag given."
             return 1
@@ -1412,7 +1412,7 @@ v3(){
       _tu_scraper(){
         _tu_json_one(){
           export GETEL_SCROLL=1 
-          gci "https://www.tumblr.com/tagged/dmitry%20averyanov"
+          gci "https://www.tumblr.com/tagged/first%20last"
           open -a Terminal && echo "Copying JS script to your clipboard"
           init="tu" 
           five_tmp="5_${init}_tmp" 
@@ -3220,7 +3220,7 @@ SCANNER
           rdl "$two_tmp" && srt "$two_tmp"
           authors="3_${init}_authors.txt" 
           mv "$two_tmp" "$authors"
-          read "tu_slug?Give a term to add to the search URL for each author's blog (i.e. 'averyanov'): "
+          read "tu_slug?Give a term to add to the search URL for each author's blog (i.e. 'name'): "
           [[ -z "$tu_slug" ]] && {
             echo "No slug given."
             return 1
@@ -6215,8 +6215,6 @@ tmp_scrpt
         rm -rf p/Blurry
         rm -rf p/dupes
       }
-      af_links=("https://coomerfans.com/u/onlyfans/309290/alex.ferrarivip" "https://smfans.com/account/onlyfans/309290/alex.ferrarivip") 
-      da_links=("https://coomerfans.com/u/fansly/329406/AveryanovDm" "https://smfans.com/account/fansly/329406/AveryanovDm" "https://fansly.com/AveryanovDm/media" "https://www.lpsg.com/threads/dmitry-averyanov.464208/page-193" "https://www.instagram.com/dm_averyanov" "https://www.pixnoy.com/profile/dm_averyanov/") 
       p1 && p2
     }
     main_exec(){
@@ -6229,4 +6227,3 @@ tmp_scrpt
   }
   main_menu
 }
-# js_snippets
