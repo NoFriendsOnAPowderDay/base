@@ -3,14 +3,17 @@
 typeset -ga ZSH_PARTS=(
      _zer.zsh
      _one.zsh
+     _sev.zsh
      _two.zsh
      _thr.zsh
+     _fiv.zsh
      _fou.zsh
+     _six.zsh
    )
 # gh_src_all part [part ...] — fetch all at once, then syntax-check and source in order.
 # No `emulate -L` here on purpose: it would undo any setopt the parts make.
 gh_src_all(){
-  local _g_base="/repos/NoFriendsOnAPowderDay/base/contents" _g_ref=${GH_SRC_REF:-main}
+  local _g_base="/repos/beardedbaby1010/Zsh/contents" _g_ref=${GH_SRC_REF:-main}
   local _g_tmp _g_f _g_rc=0
   local -i _g_i=0
   _g_tmp=$(mktemp -d /tmp/gh_src_all.XXXXXX) || return 1
@@ -61,13 +64,13 @@ cloner() {
     done
   }
   if (( $# == 0 )); then
-    gh repo clone NoFriendsOnAPowderDay/base "${indv}/base"
-    gh repo clone NoFriendsOnAPowderDay/Scripts "${indv}/Scripts"
+    gh repo clone beardedbaby1010/Zsh "${indv}/Zsh"
+    gh repo clone beardedbaby1010/Scripts "${indv}/Scripts"
     _process_files
   elif (( $# == 1 )); then
-    gh repo clone "NoFriendsOnAPowderDay/${1}" "${indv}/${1}" && _process_files
+    gh repo clone "beardedbaby1010/${1}" "${indv}/${1}" && _process_files
   elif (( $# == 2 )); then
-    gh repo clone "NoFriendsOnAPowderDay/${repo}" "${indv}/${repo}" && _process_files
+    gh repo clone "beardedbaby1010/${repo}" "${indv}/${repo}" && _process_files
   fi
   if [[ -f "${cong}" ]]; then open "${cong}"; else echo "Error: Conglomerate file was not created."; fi
 }
