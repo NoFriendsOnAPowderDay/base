@@ -8811,3 +8811,219 @@ split_mp4(){
     -reset_timestamps 1 \
     "${base}_parts/${base:t}_part_%03d.mp4"
 }
+
+change_dates_new(){
+  if [[ "${1}" == "h" || "${1}" == "help" || "${1}" == "-h" || "${1}" == "-help" || "${1}" == "--help" ]]
+  then
+    echo "change_dates
+Interactively assigns randomised macOS timestamps to every file in a directory.
+Asks only for the 'Date Created' range; everything else is derived:
+  • Date Added       → same as Date Created
+  • Date Modified    → 50% chance same as Created, else a random later time
+                       (up to 90 days after the latest Created date)
+  • Date Last Opened → same as Date Modified
+The range accepts almost any date format, e.g.:
+  2021-01-01 to 2024-12-31
+  Nov 03, 2025
+  11/3/25
+  Nov-3,25
+  3 Jan 2022 .. 2024/12/31
+Usage:
+  change_dates                 # current directory
+  change_dates \${HOME}/docs     # a given directory"
+    return 0
+  fi
+  local target_dir="${1:-.}" 
+  target_dir="${target_dir%/}" 
+  if [[ ! -d "$target_dir" ]]
+  then
+    echo "❌  Not a directory: $target_dir" >&2
+    return 1
+  fi
+  target_dir="$(cd "$target_dir" && pwd)" 
+  _parse_one_epoch(){
+    python3 -c "
+import sys, datetime
+s = sys.argv[1].strip()
+which = sys.argv[2]
+hh, mm, ss = (0,0,0) if which == 'min' else (23,59,59)
+
+def finish(dt):
+    # if the parsed string had no explicit time, apply the default
+    if dt.hour == 0 and dt.minute == 0 and dt.second == 0:
+        dt = dt.replace(hour=hh, minute=mm, second=ss)
+    print(int(dt.timestamp()))
+    sys.exit(0)
+
+# 1) dateutil handles nearly everything, incl. 2-digit years and odd separators
+try:
+    from dateutil import parser as du
+    try:
+        finish(du.parse(s, fuzzy=True))
+    except Exception:
+        pass
+except ImportError:
+    pass
+
+# 2) fallback: try a broad list of explicit formats
+fmts = [
+    '%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d',
+    '%Y/%m/%d', '%m/%d/%Y', '%m/%d/%y', '%d/%m/%Y', '%d/%m/%y',
+    '%m-%d-%Y', '%m-%d-%y', '%d-%m-%Y', '%d-%m-%y',
+    '%b %d, %Y', '%b %d %Y', '%b %d, %y', '%b %d %y',
+    '%B %d, %Y', '%B %d %Y', '%B %d, %y', '%B %d %y',
+    '%d %b %Y', '%d %b %y', '%d %B %Y', '%d %B %y',
+    '%b-%d-%Y', '%b-%d-%y', '%b-%d,%Y', '%b-%d,%y',
+    '%Y%m%d',
+]
+cleaned = s.replace(',', ', ').replace('  ', ' ').strip()
+for cand in (s, cleaned):
+    for f in fmts:
+        try:
+            finish(datetime.datetime.strptime(cand, f))
+        except ValueError:
+            continue
+sys.exit(1)
+" "$1" "$2"
+  }
+  _parse_range_epochs(){
+    local raw="$1" lo hi lo_ep hi_ep 
+    local sep_raw="${raw//../ to }" 
+    sep_raw="${sep_raw//–/ to }" 
+    sep_raw="${sep_raw//—/ to }" 
+    sep_raw="${sep_raw//→/ to }" 
+    if [[ "$sep_raw" == *" to "* ]]
+    then
+      lo="${sep_raw%% to *}" 
+      hi="${sep_raw##* to }" 
+    else
+      lo="$raw" 
+      hi="$raw" 
+    fi
+    lo_ep=$(_parse_one_epoch "$lo" "min")  || return 1
+    hi_ep=$(_parse_one_epoch "$hi" "max")  || return 1
+    echo "$lo_ep $hi_ep"
+  }
+  echo "Enter the Date Created range (Enter for default)."
+  echo "Accepts almost any format, e.g. '2021-01-01 to 2024-12-31', 'Nov 03, 2025', '11/3/25'."
+  echo ""
+  local epoch_created_min epoch_created_max
+  local default_range="2021-01-01 to 2024-12-31" answer range_out 
+  while true
+  do
+    printf "  Date Created range [%s]: " "$default_range" >&2
+    read -r answer
+    [[ -z "$answer" ]] && answer="$default_range" 
+    if range_out=$(_parse_range_epochs "$answer") 
+    then
+      epoch_created_min="${range_out%% *}" 
+      epoch_created_max="${range_out##* }" 
+      if (( epoch_created_max < epoch_created_min ))
+      then
+        echo "  ⚠️  End is before start — try again." >&2
+        continue
+      fi
+      break
+    fi
+    echo "  ⚠️  Couldn't understand that. Try e.g. 'Nov 3, 2024' or '2021-01-01 to 2024-12-31'." >&2
+  done
+  local epoch_modified_max=$(( epoch_created_max + 90 * 24 * 60 * 60 )) 
+  echo ""
+  echo "Created  : $(date -r "$epoch_created_min" '+%Y-%m-%d %H:%M:%S') → $(date -r "$epoch_created_max" '+%Y-%m-%d %H:%M:%S')"
+  echo "Modified : up to $(date -r "$epoch_modified_max" '+%Y-%m-%d %H:%M:%S') (50% of files)"
+  printf "Proceed on %s ? [y/N]: " "$target_dir"
+  local confirm
+  read -r confirm
+  [[ "$confirm" == [yY] || "$confirm" == [yY][eE][sS] ]] || {
+    echo "Aborted."
+    return 0
+  }
+  echo ""
+  _rand_epoch(){
+    local lo=$1 hi=$2 
+    local range=$(( hi - lo + 1 )) 
+    echo $(( lo + ( (RANDOM * 32768 + RANDOM) % range ) ))
+  }
+  _epoch_to_touch(){
+    python3 -c "
+import datetime, sys
+print(datetime.datetime.fromtimestamp(int(sys.argv[1])).strftime('%Y%m%d%H%M.%S'))
+" "$1"
+  }
+  _epoch_to_setfile(){
+    python3 -c "
+import datetime, sys
+print(datetime.datetime.fromtimestamp(int(sys.argv[1])).strftime('%m/%d/%Y %H:%M:%S'))
+" "$1"
+  }
+  _write_cf_xattr(){
+    local file="$1" key="$2" epoch="$3" 
+    python3 -c "
+import sys, struct, ctypes, ctypes.util
+path, key, epoch = '$file', '$key', $epoch
+CF_DIFF = 978307200
+raw  = struct.pack('<d', float(epoch - CF_DIFF))
+libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+ret  = libc.setxattr(path.encode(), key.encode(), raw, ctypes.c_size_t(len(raw)), ctypes.c_uint32(0), ctypes.c_int(0))
+if ret != 0:
+    import ctypes
+    print(f'  ⚠️  setxattr failed for {key}: errno {ctypes.get_errno()}')
+"
+  }
+  _write_lastuseddate(){
+    local file="$1" epoch="$2" 
+    python3 -c "
+import sys, struct, ctypes, ctypes.util
+path, epoch = '$file', $epoch
+CF_DIFF = 978307200
+raw  = struct.pack('<d', float(epoch - CF_DIFF)) + b'\x00' * 8   # 16 bytes total
+key  = 'com.apple.lastuseddate#PS'
+libc = ctypes.CDLL(ctypes.util.find_library('c'), use_errno=True)
+ret  = libc.setxattr(path.encode(), key.encode(), raw, ctypes.c_size_t(len(raw)), ctypes.c_uint32(0), ctypes.c_int(0))
+if ret != 0:
+    import ctypes
+    print(f'  ⚠️  setxattr failed for {key}: errno {ctypes.get_errno()}')
+"
+  }
+  local has_setfile=0 
+  command -v SetFile &> /dev/null && has_setfile=1 
+  (( has_setfile )) || echo "⚠️  SetFile not found — install Xcode CLI tools for best birth-time support: xcode-select --install"
+  local file count=0 skipped=0 
+  while IFS= read -rd '' file
+  do
+    [[ -f "$file" && ! -L "$file" ]] || {
+      (( skipped++ ))
+      continue
+    }
+    local ep_created
+    ep_created=$(_rand_epoch "$epoch_created_min" "$epoch_created_max") 
+    local ep_modified
+    if (( RANDOM % 2 == 0 ))
+    then
+      ep_modified=$ep_created 
+    else
+      ep_modified=$(_rand_epoch "$(( ep_created + 1 ))" "$epoch_modified_max") 
+    fi
+    local ts_created ts_modified
+    ts_created=$(_epoch_to_touch "$ep_created") 
+    ts_modified=$(_epoch_to_touch "$ep_modified") 
+    if (( has_setfile ))
+    then
+      SetFile -d "$(_epoch_to_setfile "$ep_created")" "$file" 2> /dev/null || true
+    fi
+    touch -t "$ts_created" "$file" 2> /dev/null || true
+    touch -mt "$ts_modified" "$file" 2> /dev/null || true
+    touch -at "$ts_modified" "$file" 2> /dev/null || true
+    _write_cf_xattr "$file" "com.apple.metadata:kMDItemDateAdded" "$ep_created"
+    _write_cf_xattr "$file" "com.apple.metadata:kMDItemLastUsedDate" "$ep_modified"
+    _write_cf_xattr "$file" "com.apple.metadata:kMDItemContentChangeDate" "$ep_modified"
+    _write_lastuseddate "$file" "$ep_modified"
+    (( count++ ))
+    echo "  ✅  $(basename "$file")"
+    echo "       created / added:      $ts_created"
+    echo "       modified / last opened: $ts_modified"
+  done < <(command find "$target_dir" -maxdepth 1 -print0)
+  echo ""
+  echo "Done — $count file(s) updated, $skipped skipped (dirs/symlinks)."
+}
+
