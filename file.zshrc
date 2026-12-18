@@ -1,3 +1,4 @@
+
 #!/usr/bin/env zsh
 # ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 # ┃                               MEGA-SCRIPTS                               ┃
@@ -63,239 +64,901 @@ compact(){
   dirs=("225589061-67948826b918747420dd20dc16c7dd78" "232016771-4b978ffbbf27e7d54916f2cfc2a63424" "232039771-1de901cba2fbc96da1e2516f23dc493d" "232039961-3d5e4906a66b50bec0fda3ef04a9ad03" "232040911-5a64f46d5c9f18c178a4faa4963afb80" "232391731-a5e46dd28435f027e1c79f43295340de" "232404211-aa770c3302123220f13ed2e38ccb2945" "232406831-f1a9d76e368b409b129d43353f8daaa2" "232407211-4fed21035692ae099b3482dae89b8c6e" "232410541-04b09d027ab87559e3b6c71a9dc51502" "940e7c-01967c3a-a43e-7622-8e6e-425ba2463daf" "940e7c-01967c3a-a43e-7622-8e6e-425ba2463daf_rebuilt")
   for d in ${dirs[@]}; do _giffle giffle $d; done
 } # figure out what to do with these...
-make_postable() {
-  shopt -s extglob
-  for f in *.(mp4|mov|m4v); do
-    [[ -e "$f" ]] || continue
-    local ext="${f:e}"
-    if [[ "$ext" == "m4v" || "$ext" == "mov" ]]; then echo "Skipping .$ext file: $f" && continue
-    elif [[ "${f: -5}" == ".part" ]]; then echo "Skipping partial file: $f" && continue
-    else
-      local size_bytes
-      size_bytes=$(stat -c%s -- "$f" 2>/dev/null || stat -f %z -- "$f" 2>/dev/null)
-      [[ -z "$size_bytes" ]] && continue
-
-      local size_mb=$(( size_bytes / 1000000 ))
-
-      if (( size_mb >= 1000 )); then
-        local duration
-        duration=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 -- "$f")
-        
-        local half_dur
-        half_dur=$(awk "BEGIN {print int(($duration / 2.0) + 0.5)}")
-        duration=$(awk "BEGIN {print int($duration + 0.5)}")
-
-        local start_1="0s"
-        local start_2="${half_dur}s"
-        local end_1="${half_dur}s"
-        local end_2="${duration}s"
-
-        printf "${blue}%-10s${grey} %s${reset}\n" "\$f:" "$f"
-        printf "${blue}%-10s${grey} %s${reset}\n" "start_1:" "$start_1"
-        printf "${blue}%-10s${grey} %s${reset}\n" "start_2:" "$start_2"
-        printf "${blue}%-10s${grey} %s${reset}\n" "end_1:" "$end_1"
-        printf "${blue}%-10s${grey} %s${reset}\n" "end_2:" "$end_2"
-        
-        _echo white "segmenting ${f}"
-        segment "$f" "$start_1" "$end_1" 2> /dev/null
-        segment "$f" "$start_2" "$end_2" 2> /dev/null
-        rm -- "$f"
-      fi
-    fi
-  done
-}
-open_ten_gifs(){
-  for d in *(/); do
-    for f in $d/${d:t}_<->.gif(N.n); do
-      new="$d/${${f:t}#${d:t}_}"
-      [[ -e $new ]] && { print -u2 "!! exists, skipping: $new"; continue }
-      mv -- "$f" "$new"
-    done
-  done
+giffle(){
   comment(){
     :
+    # giffle "$@"
     # ---------------------------------------------------------------------------
-    # open_gifs [dir ...]
-    #   Walks $basedir, and for every dir holding <N>.gif files, opens them in
-    #   gci in batches of $OG_BATCH, pausing between batches. After each dir it
-    #   waits while you sort the gifs by hand into <dir>/gg and <dir>/ngg.
-    #
-    #   The gifs are the output of `_giffle giffle` renamed down to bare numbers
-    #   (940e7c-..._12.gif -> 12.gif), so the glob is <->.gif and the sort is
-    #   numeric — 1,2,...,10 rather than 1,10,2.
-    #
-    #   OG_BASEDIR=path    default $seven/epic/Has_Gifs
-    #   OG_BATCH=10        gifs opened per batch
-    #   OG_SORT=0          skip the "sort into gg/ngg" pause
-    #   rc 3 = nothing to do
+    # giffle — drain a frames dir into size-targeted GIF batches, and undo it
+    #   giffle [verb] [dir ...]
+    #   verbs (first arg, optional):
+    #     giffle | batch     batch the frames dir(s) into gifs
+    #     ungiffle | undo    move every batch dir's frames back into <dir>
+    #     predict | dry      print the plan, move nothing, encode nothing
+    #     stats              what the history log has learned
+    #     collect | gifs     file finished gifs into <dir>/Gifs/
+    #     menu               pick an action interactively
+    #     help
+    #   no verb, no dirs  -> the menu
+    #   no verb, dirs     -> asks ONCE which action, then applies it to all
+    #   verb, no dirs     -> prompts for one dir
+    #   verb, many dirs   -> runs on each in turn:   giffle giffle *(/)
+    #   Skipping the menu is just giving it a verb:
+    #     giffle giffle shot1
+    #     giffle giffle *(/)
+    #   or source the file once (source ./giffle.zsh help) and call giffle /
+    #   ungiffle / _gb stats directly — one dir each.
+    # FOUR PARTS
+    #   _gb          shared utilities, dispatched on a leading op word
+    #   giffle       one dir -> gifs        (probe, predict, batch, encode, log)
+    #   ungiffle     one dir -> undone      (-c files the gifs instead)
+    #   giffle_menu  verbs, the action picker, and the multi-dir sweep
+    #   Helpers used by only one of those live INSIDE it, nested + main_exec.
+    #   Note zsh makes nested definitions global once the outer function runs,
+    #   so _g_encode and friends will exist in your shell afterwards — the _g_
+    #   prefix is there to keep that from colliding with anything.
+    # HOW A BATCH WORKS
+    #   1. predict how many frames make a ~GB_TARGET_MB gif, from a coefficient
+    #      learned off the history log (this dir first, then global, then a guess)
+    #   2. MOVE that many frames out of <dir> into <dir>/<base>_N/, original
+    #      names kept; a hidden .seq/ of relative symlinks gives ffmpeg the
+    #      contiguous frame_%06d run it needs
+    #   3. encode, measure, move frames in or out until the gif lands in
+    #      [GB_MIN_MB, GB_MAX_MB] as close under target as it can
+    #   4. write <dir>/<base>_N.gif, log the result, loop
+    #   5. stop when <dir> has no loose frames left
+    #   The frames MOVE, so the loop condition is just "any frames left in the
+    #   parent" — it cannot drift out of sync with the disk, and an interrupted
+    #   run resumes exactly where it stopped. ungiffle puts it all back.
+    # LOGS
+    #   forever :  $GB_LOG_DIR/history.tsv   (one row per finished batch)
+    #   per run :  $GB_LOG_DIR/runs/<stamp>_<base>.log
+    # OTHER TUNABLES (the size knobs are the typeset block below)
+    #   old → #   GB_COLORS=256    GB_DITHER=bayer:bayer_scale=5   GB_LOSSY=60
+    #   new → #   GB_COLORS=256    GB_DITHER=sierra2_4a            GB_LOSSY=20
+    #   GB_MAX_ATTEMPTS=5   GB_OUT_DIR=path   GB_GIF_DIR=path
+    #   GB_K_DEFAULT=220000    bytes per frame per megapixel, cold-start guess
+    #   GB_HISTORY_WINDOW=40   how many past rows feed the median
+    #   GB_DRYRUN=1            predict only
+    #   GB_UNDO_GIFS=delete|keep   answer ungiffle's prompt without asking
+    #   There is no copy mode: the batch dir holds the ONLY copy of its frames.
+    #   To keep the originals, cp -R the dir before running.
     # ---------------------------------------------------------------------------
   }
-  emulate -L zsh
-  setopt local_options null_glob
-  local basedir=${OG_BASEDIR:-$seven/epic/Has_Gifs}
-  local -i batch=${OG_BATCH:-10}
-  local c0="${c0}" c1="${c12}" c2="${CLR[21]}" c3="${c10}"
-  _og_open(){
+  # ── the size knobs ─────────────────────────────────────────────────────────
+  # Edit these, or override per run:  GB_TARGET_MB=12 giffle giffle <dir>
+  typeset -g GB_TARGET_MB=${GB_TARGET_MB:-45}       # aim for this
+  typeset -g GB_MAX_MB=${GB_MAX_MB:-50}          # never accept above this
+  typeset -g GB_MIN_MB=${GB_MIN_MB:-35}          # under this is only kept as a tail
+  typeset -g GB_FPS=${GB_FPS:-auto}    # auto | 30 | 15 | 10
+                                       # auto = probe a sibling video, else 30.
+    # Rate changes DURATION, not size: same frames, same bytes — decimate 
+    # the dir for fewer. GIF rounds to whole centiseconds, so 15 -> 100/7
+    # (14.29) and 30 -> 100/3 (33.33).
+  typeset -g GB_COLORS=${GB_COLORS:-256}
+  typeset -g GB_DITHER=${GB_DITHER:-sierra2_4a}   # was bayer:bayer_scale=5
+  typeset -g GB_LOSSY=${GB_LOSSY:-20}             # this was the grain; 60 was the old default
+  typeset -g GB_DITHER=${GB_DITHER:-sierra2_4a}   
+  typeset -g GB_LOSSY=${GB_LOSSY:-20}             # was 60 — this was cause of grainy-ness; 
+  # DURATION, not size: same frames, same bytes — decimate the dir if you want fewer.
+  # GIF rounds to whole centiseconds, so 15 becomes 100/7 (14.29) and 30 becomes 100/3 (33.33).
+  # ───────────────────────────────────────────────────────────────────────────
+  typeset -g GB_LOG_DIR=${GB_LOG_DIR:-$HOME/.gif_batcher}
+  typeset -g GB_HISTORY=${GB_HISTORY:-$GB_LOG_DIR/history.tsv}
+  typeset -g GB_HDR=$'ts\tdir\tbatch\twidth\theight\tmpx\text\tfps\tcolors\tdither\tlossy\tframes\tbytes\tbpf\tk\tattempts\tstatus'
+  _gb(){
     comment(){
       :
-      # Chrome directly, ONE invocation, tabs in argument order. Not gci: its
-      # -f flag takes a single path, so a batch meant ten disowned launches
-      # racing each other (tabs came up 3,5,9,8,2,1,10,6,4,7).
-      # Profile flags mirror gci's so this shares the same persistent profile
-      # and lands in the same window rather than starting a second instance.
+      # _gb <op> [args] — the things more than one of the three needs.
+      #   say <text>         echo, and append to the run log if one is open
+      #   mb <bytes>         bytes -> "12.34"
+      #   bytes <file>       size in bytes
+      #   dir <path>         normalise + validate a dir argument (no prompting:
+      #                      a prompt inside $( ) comes back as the answer)
+      #   ask [path]         prompt when empty, then dir
+      #   base <dir>         the dir's own name, "." resolved
+      #   isbatch <dir>      true if this is a finished <name>_<N>/ batch dir
+      #   dims <image>       WxH
+      #   fps <rate>         snap to a whole-centisecond delay
+      #   nframes <t> <k> <mpx>   how many frames fit the target
+      #   loginit            create the log dir + header
+      #   log <13 fields>    append a history row, set _gb_last_k
+      #   k <dir> <colors> <lossy>   prints "<k> <where it came from>"
+      #   stats [dir]        print what the log has learned
     }
-    local chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-    local profile="${GCI_PROFILE:-$HOME/.cache/gci_chrome_profile}"
-    local -a urls
-    local f
-    (( $# )) || { print -u2 -- "!! _og_open: no files given"; return 1 }
-    for f in "$@"; do urls+=( "file://${f:A}" ); done
-    print -r -- "  ${c1}opening ${#urls} file(s)${c0}"
-    "$chrome" --user-data-dir="$profile" --no-first-run \
-              --no-default-browser-check "${urls[@]}" >/dev/null 2>&1 &!
-  }                                             # Opens one batch, one Chrome invocation
-  _og_batches(){
-    comment(){
-      :
-      # "${(@)files[i,j]}" — the (@) is load-bearing. A quoted array SLICE
-      # without it joins to ONE word, so gci got all ten paths glued together
-      # as a single filename and $# inside _og_open reported 1.
-    }
-    local d=$1
-    local -a files
-    local -i total start end
-    files=( $d/<->.gif(N.n) )
-    total=$#files
-    (( total )) || { print -u2 -- ":: no <N>.gif in $d"; return 3 }
-    print -r -- "${c1}$d${c0}: ${c2}${total}${c0} gif(s), ${c2}$(( (total + batch - 1) / batch ))${c0} batch(es)"
-    for (( start = 1; start <= total; start += batch )); do
-      end=$(( start + batch - 1 ))
-      (( end > total )) && end=$total
-      _og_open "${(@)files[start,end]}"
-      (( end < total )) && read "?  ${c2}Enter for next batch (${end}/${total}): ${c0}"
-    done
-    return 0
-  }                                          # Walks one dir's gifs in slices of $batch
-
-  _og_sort(){
-    local d=$1
-    (( ${OG_SORT:-1} )) || return 0
-    mkdir -p -- "$d/gg" "$d/ngg" || return 1
-    print -r -- "  ${c1}sort them into:${c0}"
-    print -r -- "    ${c2}$d/gg${c0}"
-    print -r -- "    ${c2}$d/ngg${c0}"
-    read "?  ${c2}Enter once finished: ${c0}"
-    return 0
-  }                                             # Makes gg/ngg and waits on you
-
-  _og_dirs(){
-    comment(){
-      :
-      # No args = every dir under $basedir. gg/ngg are our own output and hold
-      # the same <N>.gif names, so a second run would re-open what you already
-      # sorted — skip them.
-    }
-    local x d
-    typeset -ga _og_targets=()
-    if (( $# )); then
-      for x in "$@"; do
-        d=${x%/}
-        [[ -d $d ]] || { print -u2 -- "!! not a directory: $x"; continue }
-        _og_targets+=( "$d" )
-      done
-    else
-      for d in $basedir/*(/N); do
-        [[ ${d:t} == (gg|ngg) ]] && continue
-        _og_targets+=( "$d" )
-      done
-    fi
-    (( ${#_og_targets} ))
-  }                                             # Fills _og_targets[]
-
-  main_exec(){
-    local d
-    local -i ok=0 skip=0 i=0
-    [[ -d $basedir ]] || { print -u2 -- "!! no such directory: $basedir"; return 1 }
-    _og_dirs "$@" || { print -u2 -- "!! nothing to open under $basedir"; return 3 }
-    for d in "${_og_targets[@]}"; do
-      (( i++ ))
-      print -r -- ""
-      print -r -- "━━━ [$i/${#_og_targets}] ${d:t} ━━━"
-      if _og_batches "$d"; then
-        _og_sort "$d" && (( ok++ ))
-      else
-        (( skip++ ))
-      fi
-    done
-    print -r -- ""
-    print -r -- "${c3}done — ${ok} dir(s) processed, ${skip} skipped${c0}"
-    return 0
-  }                                             # Executes
-  main_exec "$@"
-}
-gifdir_reorg(){
-  _show_colors
-  z="${c0}"; y="${c12}"; x="${c21}"; w="${c20}"; v="${c4}"; u"${c2}"; 
-  for d in *(/); do
-    f="$d/${d}_1.gif"
-    comment(){
-      :
-#     printf "\n${y}\$d contains \$f\!" 
-#     printf "\n  ${y}\${f}:   ${x}${f}"
-#     printf "\n  ${y}\$d:     ${x}$d"
-#     printf "\n  ${y}\${f:h}: ${x}${f:h}"
-#     printf "\n  ${y}\${f:t}: ${x}${f:t}"
-#     printf "\n  ${y}\${f:r}: ${x}${f:r}\n"
-#     printf "${z}\${f:h}${w} PLUS "
-    }
-    n_gif_loop(){
-      for f in $d/*.jpg(N); do
-        new_gpa="No_Gifs"; new_dad="${new_gpa}/${f:h}"; new_kid="${new_dad}/${f}"
-        mkdir -p $new_gpa $new_dad
-        printf "${y}Variable derrivation:                                       Other interesting expansions:${x}\n  ${x}new_gpa=${w}\"Has_Gifs             ${x}\${f:t}: ${w}${f:t}\n  ${x}new_dad=${w}\"\${new_gpa}/\${f:h}\"                                       ${x}\${\${f:t}##*_}: ${w}${${f:t}##*_}\n  ${x}_suffix=${w}\"\${\${f:t}##*_}\"                                            ${x}\${\${f:t}#*_}: ${w}${${f:t}#*_}\n  ${x}new_kid=${w}\"Has_Gifs/\${f:t}/\${\${f:t}##*_}\"                             ${x}\${\${f:t:r}##*_}: ${w}${${f:t:r}##*_}\n${v}∴ new_kid=\"\${new_dad}/\${_suffix}\n${z}Moving \$f ⮕  ${v}\$new_kid        ${w}(${new_kid})${z}\n\n"
-        # printf "\n${y}\${____REPLACE____}: ${x}${____REPLACE____}"
-        # printf "\n${z}Variable definitions listed here:\n  " && printf "${x}new_gpa=${w}" && printf '"Has_Gifs"\n' && printf "${x}new_dad=${w}" && printf '"${new_gpa}/${f:h}"\n' && printf "${x}suffix=${w}" && printf '"${${f:t}##*_}"\n' && printf "${x}{new_kid}=${w}" && printf '"${new_dad}/${_suffix}"\n'
-        mv $f ${new_kid}
-      done
-    }
-    y_gif_loop(){
-      comment(){
-        :
-#       # alternatives for f in ...
-#         # $d/*_<->.pdf(N); do
-#         # or
-#         # setopt extendedglob 
-#         # $d/*_[0-9]#.pdf(N); do
-#         # or 
-#         # $d/*_[0-9]+.gif(N); do 
-#         # or
-#         # $d/232391031-cc72d5d0ea54044ee1ccfc06f124f07e_24.gif(N); do
-      }
-      for f in $d/*.jpg(N); do
+    emulate -L zsh
+    setopt local_options null_glob
+    local op=${1:-}
+    (( $# )) && shift
+    case $op in
+      say)
+        print -r -- "$@"
+        [[ -n ${_gb_runlog:-} ]] && print -r -- "$@" >> "$_gb_runlog"
+        return 0 ;;
+      mb)
+        printf '%.2f' $(( $1 / 1048576.0 ))
+        return 0 ;;
+      bytes)
+        zmodload -F zsh/stat b:zstat 2>/dev/null
+        local -a s
+        zstat -A s +size "$1" 2>/dev/null || { print -r -- 0; return 1 }
+        print -r -- "${s[1]}"
+        return 0 ;;
+      dir)
+        local d=$1 q=$'\x27\x22'
+        d=${${d#[$q]}%[$q]}
+        d=${d## }; d=${d%% }
+        d=${~d}
+        [[ $d == -* ]] && d="./$d"
+        d=${d%/}
+        [[ -d $d ]] || { print -u2 -- "!! not a directory: $d"; return 1 }
+        print -r -- "$d"
+        return 0 ;;
+      ask)
+        local d=$1
+        if [[ -z $d ]]; then
+          read "d?frames dir (blank = current dir): " || return 1
+          [[ -z $d ]] && d=.
+        fi
+        _gb dir "$d"
+        return $? ;;
+      base)
+        [[ $1 == "." ]] && { print -r -- ${PWD:t}; return 0 }
+        print -r -- ${1:t}
+        return 0 ;;
+      isbatch)
         comment(){
           :
-#         # alternatives for f in ...
-#         # $d/*_<->.pdf(N); do
-#         # or
-#         # setopt extendedglob 
-#         # $d/*_[0-9]#.pdf(N); do
-#         # or 
-#         # $d/*_[0-9]+.gif(N); do 
-#         # or
-#         # $d/232391031-cc72d5d0ea54044ee1ccfc06f124f07e_24.gif(N); do
+          # `giffle *(/)` globs the batch dirs too, and they are full of
+          # frame_*.jpg — without this a second sweep re-batches shot_1/ into
+          # shot_1_1/ and buries the frames one level deeper.
         }
-        new_gpa="Has_Gifs"; new_dad="${new_gpa}/${f:h}"; suffix="${${f:t}##*_}"; new_kid="${new_dad}/${suffix}"
-        printf "${y}Variable derrivation:                                       Other interesting expansions:${x}\n  ${x}new_gpa=${w}\"Has_Gifs             ${x}\${f:t}: ${w}${f:t}\n  ${x}new_dad=${w}\"\${new_gpa}/\${f:h}\"                                       ${x}\${\${f:t}##*_}: ${w}${${f:t}##*_}\n  ${x}_suffix=${w}\"\${\${f:t}##*_}\"                                            ${x}\${\${f:t}#*_}: ${w}${${f:t}#*_}\n  ${x}new_kid=${w}\"Has_Gifs/\${f:t}/\${\${f:t}##*_}\"                             ${x}\${\${f:t:r}##*_}: ${w}${${f:t:r}##*_}\n\n${v}∴ new_kid=\"\${new_dad}/\${_suffix}\n${z}Moving \$f ⮕  \$new_kid        ${w}(${new_kid})${z}\n\n"
-        printf "${y}Variable derrivation:                                       Other interesting expansions:${x}\n  ${x}new_gpa=${w}\"Has_Gifs             ${x}\${f:t}: ${w}${f:t}\n  ${x}new_dad=${w}\"\${new_gpa}/\${f:h}\"                                       ${x}\${\${f:t}##*_}: ${w}${${f:t}##*_}\n  ${x}_suffix=${w}\"\${\${f:t}##*_}\"                                            ${x}\${\${f:t}#*_}: ${w}${${f:t}#*_}\n  ${x}new_kid=${w}\"Has_Gifs/\${f:t}/\${\${f:t}##*_}\"                             ${x}\${\${f:t:r}##*_}: ${w}${${f:t:r}##*_}\n\n${v}∴ new_kid=\"\${new_dad}/\${_suffix}\n${z}Moving \$f ⮕  \$new_kid        ${w}(${new_kid})${z}\n\n"
-        # printf "\n${y}\${____REPLACE____}: ${x}${____REPLACE____}"
-        # printf "\n${z}Variable definitions listed here:\n  " && printf "${x}new_gpa=${w}" && printf '"Has_Gifs"\n' && printf "${x}new_dad=${w}" && printf '"${new_gpa}/${f:h}"\n' && printf "${x}suffix=${w}" && printf '"${${f:t}##*_}"\n' && printf "${x}{new_kid}=${w}" && printf '"${new_dad}/${_suffix}"\n'
-        mv $f ${new_dad}
-      done
+        local d=${1%/}
+        [[ ${d:t} == *_<-> && -f "${d:h}/${d:t}.gif" ]]
+        return $? ;;
+      dims)
+        local f=$1 out w h
+        if (( $+commands[ffprobe] )); then
+          out=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+                  -of csv=p=0:s=x -i "$f" 2>/dev/null)
+          out=${out%%$'\n'*}; out=${out%%,*}
+          [[ $out == <->x<-> && $out != 0x0 ]] && { print -r -- "$out"; return 0 }
+        fi
+        if (( $+commands[sips] )); then
+          out=$(sips -g pixelWidth -g pixelHeight "$f" 2>/dev/null)
+          w=${${(M)${(f)out}:#*pixelWidth:*}##*: }
+          h=${${(M)${(f)out}:#*pixelHeight:*}##*: }
+          [[ $w == <-> && $h == <-> ]] && { print -r -- "${w}x${h}"; return 0 }
+        fi
+        return 1 ;;
+      fps)
+        comment(){
+          :
+          # GIF delays are whole centiseconds, so 30fps becomes an alternating
+          # 3cs/4cs stutter. Snap so every delay is identical. Under 2cs gets
+          # clamped to 10cs by browsers, hence the floor.
+        }
+        local dec cs
+        dec=$(awk -v f="$1" 'BEGIN{split(f,a,"/"); d=(a[2]==""?1:a[2]); printf "%.6f", a[1]/d}')
+        cs=$(awk -v f="$dec" 'BEGIN{u=int(100/f+0.5); print (u<2?2:u)}')
+        print -r -- "100/$cs"
+        return 0 ;;
+      nframes)
+        comment(){
+          :
+          # bytes ~= frames * k * megapixels, so frames = target / (k * mpx).
+        }
+        awk -v t="$1" -v k="$2" -v m="$3" 'BEGIN{
+              d = k * m; if (d <= 0) { print 1; exit }
+              n = int(t / d); print (n < 1 ? 1 : n) }'
+        return 0 ;;
+      loginit)
+        mkdir -p "$GB_LOG_DIR/runs" || return 1
+        [[ -s $GB_HISTORY ]] || print -r -- "$GB_HDR" > "$GB_HISTORY"
+        return 0 ;;
+      log)
+        comment(){
+          :
+          # log <dir> <batch> <w> <h> <ext> <fps> <colors> <dither> <lossy>
+          #     <frames> <bytes> <attempts> <status>
+          #   Derives bytes-per-frame and k (bytes per frame per megapixel). k is
+          #   the only number the predictor reads back — it is what makes a
+          #   1920x1080 dir and a 480x480 dir comparable.
+        }
+        local dir=$1 batch=$2 w=$3 h=$4 ext=$5 fps=$6 colors=$7 dither=$8 lossy=$9
+        local frames=${10} bytes=${11} attempts=${12} st=${13}
+        local mpx bpf kk ts
+        mpx=$(awk -v w=$w -v h=$h 'BEGIN{printf "%.6f", w*h/1000000.0}')
+        bpf=$(awk -v b=$bytes -v n=$frames 'BEGIN{printf "%.1f", (n>0? b/n : 0)}')
+        kk=$(awk -v b=$bpf -v m=$mpx 'BEGIN{printf "%.1f", (m>0? b/m : 0)}')
+        ts=$(date +%Y-%m-%dT%H:%M:%S)
+        comment(){
+          :
+          # printf, NOT print -r: -r is exactly the flag that stops \t being an
+          # escape, so print -r wrote the rows with literal backslash-t and
+          # awk -F'\t' saw one field per line. Every lookup came back empty and
+          # every run silently used the cold-start guess.
+        }
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "$ts" "$dir" "$batch" "$w" "$h" "$mpx" "$ext" "$fps" "$colors" "$dither" \
+          "$lossy" "$frames" "$bytes" "$bpf" "$kk" "$attempts" "$st" >> "$GB_HISTORY"
+        typeset -g _gb_last_k=$kk
+        return 0 ;;
+      med)
+        comment(){
+          :
+          # med <n> [n ...] -> the median. Used for the in-run estimate, where
+          # every encode attempt is an observation worth keeping.
+        }
+        local -a v
+        v=( ${(f)"$(print -l -- "$@" | sort -n)"} )
+        (( ${#v} )) || return 1
+        print -r -- "${v[$(( (${#v} + 1) / 2 ))]}"
+        return 0 ;;
+      k)
+        comment(){
+          :
+          # Median k over the most recent GB_HISTORY_WINDOW rows with the SAME
+          # encoder settings, narrowest evidence first:
+          #   this dir  -> same source material, by far the best predictor
+          #   same WxH  -> k is per-megapixel, but content at one size still
+          #                behaves more like itself than like anything else
+          #   global    -> anything with these encoder settings
+          #   default   -> the cold-start guess
+          # Median, not mean, so one pathological batch can't drag the estimate.
+          # Prints "<k> <source>" on one line: a global set here would be lost,
+          # since callers read this through $( ) and that is a subshell.
+        }
+        local dirkey=$1 colors=$2 lossy=$3 w=${4:-} h=${5:-} sc kk="" src=""
+        for sc in dir dims global; do
+          local -a ks
+          ks=( ${(f)"$(awk -F'\t' -v dk="$dirkey" -v c="$colors" -v l="$lossy" \
+                            -v sc="$sc" -v w="$w" -v h="$h" '
+                NR == 1                  { next }
+                $17 != "ok"              { next }
+                $9  != c                 { next }
+                $11 != l                 { next }
+                sc == "dir"  && $2 != dk { next }
+                sc == "dims" && (w == "" || $4 != w || $5 != h) { next }
+                $15 + 0 <= 0             { next }
+                                         { print $15 }
+              ' "$GB_HISTORY" 2>/dev/null | tail -n ${GB_HISTORY_WINDOW:-40} | sort -n)"} )
+          if (( ${#ks} )); then
+            kk=${ks[$(( (${#ks} + 1) / 2 ))]}
+            case $sc in
+              dir)    src="this dir, ${#ks} row(s)" ;;
+              dims)   src="${w}x${h} elsewhere, ${#ks} row(s)" ;;
+              global) src="global history, ${#ks} row(s)" ;;
+            esac
+            break
+          fi
+        done
+        [[ -z $kk ]] && { kk=${GB_K_DEFAULT:-220000}; src="built-in default" }
+        print -r -- "$kk $src"
+        return 0 ;;
+      stats)
+        [[ -r $GB_HISTORY ]] || { print -u2 -- "!! no history yet: $GB_HISTORY"; return 1 }
+        local dirkey=""
+        [[ -n $1 ]] && dirkey=${1:A}
+        awk -F'\t' -v dk="$dirkey" '
+          NR == 1 { printf "%-19s %-7s %6s %10s %9s %10s  %s\n",
+                           "when","batch","frames","size(MB)","k","dims","dir"; next }
+          dk != "" && $2 != dk { next }
+          { printf "%-19s %-7s %6s %10.2f %9.0f %10s  %s\n",
+                   $1, $3, $12, $13/1048576, $15, $4"x"$5, $2 }
+        ' "$GB_HISTORY"
+        local n kk wh
+        n=$(awk -F'\t' -v dk="$dirkey" 'NR>1 && (dk=="" || $2==dk){c++} END{print c+0}' "$GB_HISTORY")
+        wh=$(awk -F'\t' -v dk="$dirkey" 'NR>1 && (dk=="" || $2==dk){w=$4; h=$5} END{if(w) print w" "h}' "$GB_HISTORY")
+        print -r -- ""
+        print -r -- ":: $n row(s)"
+        kk=$(_gb k "${dirkey:-/nowhere}" "$GB_COLORS" "$GB_LOSSY" ${=wh})
+        print -r -- ":: k in use: ${kk%% *} bytes/frame/MP  (from: ${kk#* })"
+        # old → kk=$(_gb k "${dirkey:-/nowhere}" "${GB_COLORS:-256}" "${GB_LOSSY:-60}")
+        kk=$(_gb k "${dirkey:-/nowhere}" "$GB_COLORS" "$GB_LOSSY" ${=wh})
+        print -r -- ":: k in use: ${kk%% *} bytes/frame/MP  (from: ${kk#* })"
+        return 0 ;;
+      *)
+        print -u2 -- "_gb: unknown op: $op"
+        return 2 ;;
+    esac
+  }
+  giffle(){
+    comment(){
+      :
+      # giffle [dir] [fps] — batch ONE dir. rc 3 means "nothing to do here",
+      # which the sweep reports as a skip rather than a failure; rc 1 stays
+      # reserved for something actually going wrong.
+        # NOTE on variable names: zsh reserves `status` (it is an alias for $?),
+      # so the per-batch outcome is `st`. Assigning to a read-only kills the
+      # function mid-loop, which looks exactly like "it only did one batch".
     }
-    if [[ ! -f "$f" ]]; then n_gif_loop; fi
-    if [[ -f "$f" ]]; then y_gif_loop; fi
-  done
-  echo "${z}Zz\n${y}Yy\n${x}Xx\n${w}Ww\n${v}Vv\n${u}Uu"
+    emulate -L zsh
+    setopt local_options null_glob
+    _g_probe(){
+      comment(){
+        :
+        # One representative frame, for the extension and the dimensions. Looks
+        # in the parent first, then inside batch dirs — so a run interrupted
+        # after everything had already moved out can still start up.
+      }
+      local d=${1%/}
+      local -a f
+      f=( $d/frame_<->.(png|jpeg|jpg|PNG|JPEG|JPG)(N.n) )
+      (( ${#f} )) || f=( $d/*_<->/frame_<->.(png|jpeg|jpg|PNG|JPEG|JPG)(N.n) )
+      (( ${#f} )) || { print -u2 -- "!! no frame_<num>.(png|jpeg) under $d"; return 1 }
+      typeset -g _g_ext=${f[1]:e}
+      typeset -g _g_frame=${f[1]}
+      return 0
+    }
+    _g_next(){
+      comment(){
+        :
+        # An unfinished batch (dir has frames, gif missing) wins — that is an
+        # interrupted run, and its frames are already out of the parent, so
+        # starting a fresh batch would strand them. Otherwise highest existing
+        # <base>_<N> plus one, never restarting at 1 over finished work.
+      }
+      local d=$1 outdir=$2 base=$3 f n
+      local -i i=1 j=0
+      for f in $outdir/${base}_<->.gif(N) $d/${base}_<->(N/); do
+        n=${${f:t:r}##${base}_}
+        [[ $n == <-> ]] || continue
+        (( n >= i )) && (( i = n + 1 ))
+      done
+      for (( j = 1; j < i; j++ )); do
+        [[ -d $d/${base}_${j} && ! -f $outdir/${base}_${j}.gif ]] || continue
+        local -a leftover
+        leftover=( $d/${base}_${j}/frame_<->.*(N) )
+        (( ${#leftover} )) && { print -r -- $j; return 0 }
+      done
+      print -r -- $i
+      return 0
+    }
+    _g_resize(){
+      comment(){
+        :
+        # _g_resize <parent> <bdir> <n> -> _g_have
+        #   Makes <bdir> hold exactly n frames by MOVING them in from the parent
+        #   or back out to it, then rebuilds <bdir>/.seq/frame_%06d.<ext> as
+        #   relative symlinks for ffmpeg.
+        #   Growing takes the lowest-numbered frames left in the parent;
+        #   shrinking returns the highest-numbered ones in the batch. Both lists
+        #   are numeric-sorted, so a batch is always a contiguous run and the
+        #   parent always holds the tail.
+        #   Original names are kept: the batch dir is the only copy, renumbering
+        #   would destroy the record of which frames these were, and ungiffle
+        #   needs them to put everything back.
+      }
+      local d=$1 bdir=$2
+      local -i n=$3 i=0 kk=0
+      mkdir -p "$bdir/.seq" || return 1
+      local -a have pool
+      have=( $bdir/frame_<->.$_g_ext(N.n) )
+      pool=( $d/frame_<->.$_g_ext(N.n) )
+      if (( ${#have} < n )); then
+        local -i need=$(( n - ${#have} ))
+        (( need > ${#pool} )) && need=${#pool}
+        for (( i = 1; i <= need; i++ )); do
+          mv "${pool[i]}" "$bdir/" || return 1
+        done
+      elif (( ${#have} > n )); then
+        for (( i = ${#have}; i > n; i-- )); do
+          mv "${have[i]}" "$d/" || return 1
+        done
+      fi
+      have=( $bdir/frame_<->.$_g_ext(N.n) )
+      rm -f $bdir/.seq/frame_<->.*(N)
+      for (( i = 1; i <= ${#have}; i++ )); do
+        (( kk++ ))
+        ln -sf "../${have[i]:t}" "$(printf "%s/frame_%06d.%s" "$bdir/.seq" $kk "$_g_ext")" || return 1
+      done
+      typeset -g _g_have=${#have}
+      return 0
+    }
+    _g_encode(){
+      comment(){
+        :
+        # One palette per batch (stats_mode=diff wsevens the moving pixels), then
+        # gifsicle -O3 --lossy. That pass roughly halves the file, so it runs
+        # BEFORE the size is measured — otherwise every prediction is calibrated
+        # against a number you never ship.
+        # -nostdin so ffmpeg can't eat the terminal's stdin inside the loop.
+      }
+      local bdir=$1 out=$2 fps=$3 colors=$4 dither=$5 lossy=$6
+      ffmpeg -v error -nostdin -y -framerate "$fps" -start_number 1 \
+        -i "$bdir/.seq/frame_%06d.$_g_ext" \
+        -filter_complex "split[a][b];[a]palettegen=stats_mode=diff:max_colors=${colors}[p];[b][p]paletteuse=dither=${dither}:diff_mode=rectangle" \
+        -loop ${GB_LOOP:-0} "$out" || return 1
+      if (( $+commands[gifsicle] )); then
+        local -a lo
+        (( lossy > 0 )) && lo=( --lossy=$lossy )
+        gifsicle -O3 $lo -b "$out" 2>/dev/null
+      fi
+      [[ -s $out ]] || return 1
+      return 0
+    }
+    main_exec(){
+      local d fps=$2
+      d=$(_gb ask "$1") || return 1
+      (( $+commands[ffmpeg] )) || { print -u2 -- "!! ffmpeg not in PATH"; return 1 }
+      if _gb isbatch "$d"; then
+        print -u2 -- ":: $d is a finished batch dir — skipping"
+        return 3
+      fi
+      _gb loginit || return 1
+      _g_probe "$d" || return 3
+      local base=$(_gb base "$d") dirkey=${d:A}
+      local outdir=${GB_OUT_DIR:-$d}
+      mkdir -p "$outdir" || return 1
+      typeset -g _gb_runlog="$GB_LOG_DIR/runs/$(date +%Y%m%d-%H%M%S)_${base}.log"
+      : > "$_gb_runlog"
+      local dims iw ih mpx
+      dims=$(_gb dims "$_g_frame") || {
+        print -u2 -- "!! couldn't read dimensions from $_g_frame"; return 1 }
+      iw=${dims%x*}; ih=${dims#*x}
+      mpx=$(awk -v w=$iw -v h=$ih 'BEGIN{printf "%.6f", w*h/1000000.0}')
+      comment(){
+        :
+        # Rate precedence: the second argument, then GB_FPS, then a sibling
+        # video's native rate, then 30. GB_FPS=auto keeps the probe; any number
+        # pins it and skips the probe entirely.
+      }
+      if [[ -z $fps ]]; then
+        fps=${GB_FPS:-auto}
+        if [[ $fps == auto ]]; then
+          fps=""
+          local sib
+          for sib in $d.mp4 $d.mov $d.m4v $d.webm $d.gif $d.webp; do
+            [[ -f $sib ]] || continue
+            whence -w vfps_ >/dev/null 2>&1 && fps=$(vfps_ "$sib")
+            [[ -n $fps ]] && break
+          done
+        fi
+      fi
+      [[ -z $fps ]] && fps=30
+      fps=$(_gb fps "$fps")
+      local colors=${GB_COLORS:-256} dither=${GB_DITHER:-sierra2_4a}
+      # old → local colors=${GB_COLORS:-256} dither=${GB_DITHER:-bayer:bayer_scale=5}
+      local -i lossy=${GB_LOSSY:-20}
+      # old → local -i lossy=${GB_LOSSY:-60}
+      local -i target=$(( GB_TARGET_MB * 1048576 ))
+      local -i min_b=$(( GB_MIN_MB * 1048576 ))
+      local -i max_b=$(( GB_MAX_MB * 1048576 ))
+      local -i accept_lo=$(( target * 90 / 100 ))
+      local -i max_attempts=${GB_MAX_ATTEMPTS:-5}
+      local k k_src
+      k=$(_gb k "$dirkey" "$colors" "$lossy" "$iw" "$ih")
+      k_src=${k#* }; k=${k%% *}
+      local -i n_pred
+      n_pred=$(_gb nframes "$target" "$k" "$mpx")
+      local -a pool0 pend0
+      pool0=( $d/frame_<->.$_g_ext(N.n) )
+      pend0=( $d/${base}_<->/frame_<->.$_g_ext(N.n) )
+      local -i total0=$(( ${#pool0} + ${#pend0} ))
+      _gb say ":: $d"
+      _gb say "   frames      : ${#pool0} loose${pend0:+ + ${#pend0} in an unfinished batch}  (.$_g_ext)"
+      _gb say "   dimensions  : ${iw}x${ih}  (${mpx} MP)"
+      _gb say "   rate        : $fps  (from ${GB_FPS}, snapped to a whole-centisecond delay)"
+      _gb say "   encoder     : colors=$colors dither=$dither lossy=$lossy"
+      _gb say "   size window : $(_gb mb $min_b)-$(_gb mb $max_b) MB, target $(_gb mb $target) MB"
+      _gb say "   k           : $k bytes/frame/MP  (from: $k_src)"
+      _gb say "   prediction  : ~$n_pred frames per batch -> ~$(( total0 / (n_pred > 0 ? n_pred : 1) + 1 )) batch(es)"
+      _gb say "   frames MOVE out of $d into each batch dir  (undo: ungiffle $d)"
+      _gb say "   run log     : $_gb_runlog"
+      _gb say ""
+      if (( ${GB_DRYRUN:-0} )); then
+        _gb say ":: dry run — nothing moved, nothing encoded"
+        return 0
+      fi
+      comment(){
+        :
+        # The disk is the loop condition: every finished batch physically moves
+        # its frames out, so "are there frames left in the parent" is the same
+        # question as "is there work left". Nothing to keep in sync.
+      }
+      local -i made=0 used=0
+      local -a sum_lines _g_obs
+      _g_obs=()
+      while :; do
+        local -i batch
+        batch=$(_g_next "$d" "$outdir" "$base")
+        local bdir="$d/${base}_${batch}"
+        local -a pool have
+        pool=( $d/frame_<->.$_g_ext(N.n) )
+        have=( $bdir/frame_<->.$_g_ext(N.n) )
+        local -i avail=$(( ${#pool} + ${#have} ))
+        (( avail )) || break
+        local -i n_cur=$n_pred
+        (( n_cur > avail )) && n_cur=$avail
+        (( n_cur < 1 )) && n_cur=1
+        local try="$outdir/.${base}_${batch}.try.gif"
+        local best="$outdir/.${base}_${batch}.best.gif"
+        local final="$outdir/${base}_${batch}.gif"
+        rm -f "$try" "$best"
+        _gb say ":: batch $batch — $avail frame(s) available, starting at $n_cur"
+        local -i attempt=0 bytes=0 best_n=0 best_bytes=0
+        local -A tried
+        tried=()
+        while (( attempt < max_attempts )); do
+          (( attempt++ ))
+          tried[$n_cur]=1
+          _g_resize "$d" "$bdir" $n_cur || return 1
+          n_cur=$_g_have
+          if ! _g_encode "$bdir" "$try" "$fps" "$colors" "$dither" "$lossy"; then
+            print -u2 -- "!! encode failed: $bdir  (frames are safe in that dir)"
+            return 1
+          fi
+          bytes=$(_gb bytes "$try")
+          comment(){
+            :
+            # Every attempt is a real measurement of (frames, bytes) at this
+            # size — including the rejected ones. Logging only the accepted
+            # batch threw away two to four observations per batch, which is
+            # most of the evidence the run produces.
+          }
+          _g_obs+=( $(awk -v b=$bytes -v n=$n_cur -v m=$mpx 'BEGIN{
+                        printf "%.1f", (n > 0 && m > 0 ? b/(n*m) : 0) }') )
+          _gb say "   attempt $attempt: $n_cur frames -> $(_gb mb $bytes) MB"
+          comment(){
+            :
+            # Best = the largest gif still under the ceiling. "As many frames as
+            # possible" is the point, so a bigger legal file always wins.
+          }
+          if (( bytes <= max_b && bytes > best_bytes )); then
+            best_bytes=$bytes; best_n=$n_cur
+            mv -f "$try" "$best"
+          else
+            rm -f "$try"
+          fi
+          (( bytes >= accept_lo && bytes <= max_b )) && break
+          (( bytes < accept_lo && n_cur >= avail )) && break
+          if (( bytes > max_b && n_cur <= 1 )); then
+            best_n=1
+            _g_resize "$d" "$bdir" 1 || return 1
+            _g_encode "$bdir" "$best" "$fps" "$colors" "$dither" "$lossy" || return 1
+            best_bytes=$(_gb bytes "$best")
+            _gb say "   !! a single frame is already $(_gb mb $best_bytes) MB — ch_dims the source down"
+            break
+          fi
+          local -i n_new
+          n_new=$(awk -v n=$n_cur -v t=$target -v b=$bytes 'BEGIN{
+                    v = int(n * t / b + 0.5); print (v < 1 ? 1 : v) }')
+          (( n_new > avail )) && n_new=$avail
+          (( n_new == n_cur )) && (( n_new = bytes < target ? n_cur + 1 : n_cur - 1 ))
+          (( n_new < 1 )) && n_new=1
+          (( n_new > avail )) && n_new=$avail
+          if (( ${+tried[$n_new]} )); then
+            _gb say "   converged (frame count $n_new already tried)"
+            break
+          fi
+          n_cur=$n_new
+        done
+        if (( best_n == 0 )); then
+          print -u2 -- "!! batch $batch produced nothing under $(_gb mb $max_b) MB"
+          print -u2 -- "   its frames are in $bdir — ungiffle $d puts them back"
+          rm -f "$best" "$try"
+          return 1
+        fi
+        _g_resize "$d" "$bdir" $best_n || return 1
+        if (( _g_have != best_n )); then
+          print -u2 -- "!! batch $batch holds $_g_have frame(s), expected $best_n — stopping"
+          return 1
+        fi
+        mv -f "$best" "$final" || return 1
+        rm -f "$try"
+        rm -rf "$bdir/.seq"
+        local st=ok
+        (( best_bytes < min_b )) && st=under
+        (( best_bytes > max_b )) && st=over
+        _gb log "$dirkey" "$batch" "$iw" "$ih" "$_g_ext" "$fps" "$colors" \
+                "$dither" "$lossy" "$best_n" "$best_bytes" "$attempt" "$st"
+        _gb say ":: batch $batch done: $best_n frames -> ${final:t}  $(_gb mb $best_bytes) MB  [$st, $attempt encode(s)]"
+        sum_lines+=( "  ${base}_${batch}  $(printf '%5d' $best_n) frames  $(printf '%6s' $(_gb mb $best_bytes)) MB" )
+        comment(){
+          :
+          # Re-estimate off the median of EVERY observation this run — attempts
+          # included — rather than the single last batch. One odd batch (a hard
+          # cut, a flash frame) shouldn't yank the next prediction around, and
+          # the median of a dozen in-run observations beats the history median
+          # because it is this exact material at this exact size.
+        }
+        if (( ${#_g_obs} )); then
+          k=$(_gb med "${_g_obs[@]}")
+          n_pred=$(_gb nframes "$target" "$k" "$mpx")
+          (( n_pred < 1 )) && n_pred=1
+          _gb say "   k -> $k bytes/frame/MP from ${#_g_obs} observation(s); next batch starts at $n_pred"
+        fi
+        (( made++ ))
+        (( used += best_n ))
+        local -a still
+        still=( $d/frame_<->.$_g_ext(N) )
+        _gb say "   $d has ${#still} loose frame(s) left"
+        _gb say ""
+      done
+      _gb say ":: done — $made gif(s), $used frame(s) consumed"
+      local l
+      for l in "${sum_lines[@]}"; do _gb say "$l"; done
+      local -a leftover
+      leftover=( $d/frame_<->.*(N) )
+      (( ${#leftover} )) && _gb say ":: $d still holds ${#leftover} frame(s) with a different extension than .$_g_ext"
+      _gb say ":: k is now $k bytes/frame/MP for ${iw}x${ih} at these settings"
+      _gb say ":: history: $GB_HISTORY"
+      return 0
+    }
+    main_exec "$@"
+  }
+  ungiffle(){
+    comment(){
+      :
+      # ungiffle [-c] [dir] — put a giffled dir back the way it was.
+      #   Moves frame_<num>.* out of every <base>_<N>/ back into <dir>, drops the
+      #   .seq symlink dirs, removes the batch dirs once empty, and offers to
+      #   delete the gifs (GB_UNDO_GIFS=delete|keep answers without asking — a
+      #   sweep over thirty dirs should not stop to ask thirty times).
+      #   Never overwrites: a frame whose name is already loose in the parent is
+      #   left in the batch dir and reported. That makes the undo safe to run
+      #   twice, and safe on a half-finished batch.
+      #   A batch dir holding anything OTHER than frames is kept, not rmdir'd —
+      #   whatever else you put in there is not ours to delete.
+      #   History rows are left alone on purpose: they are real measurements, and
+      #   discarding them would make the next run guess from scratch.
+        #   -c / --collect files <dir>/*.gif into <dir>/Gifs/ instead. That is
+      #   filing, not undoing: the batch dirs and their frames are untouched.
+      #   Run it BEFORE ungiffle and the undo won't find the gifs to offer
+      #   deleting them.
+      #   rc 3 = nothing to do.
+    }
+    emulate -L zsh
+    setopt local_options null_glob
+    local mode=undo
+    [[ $1 == (-c|--collect|collect) ]] && { mode=collect; shift }
+    local d
+    d=$(_gb ask "$1") || return 1
+    local base=$(_gb base "$d")
+    local outdir=${GB_OUT_DIR:-$d}
+    local f dst
+    if [[ $mode == collect ]]; then
+      local gifdir=${2:-${GB_GIF_DIR:-$d/Gifs}}
+      local -a gifs
+      gifs=( $d/*.gif(N) )
+      if (( ${#gifs} == 0 )); then
+        print -u2 -- ":: no gifs in $d — nothing to collect"
+        return 3
+      fi
+      mkdir -p "$gifdir" || return 1
+      local -i n=0 skipped=0
+      for f in $gifs; do
+        if [[ -e $gifdir/${f:t} ]]; then
+          print -u2 -- "!! ${f:t} already in ${gifdir:t}/ — skipped"
+          (( skipped++ ))
+          continue
+        fi
+        mv "$f" "$gifdir/" || return 1
+        (( n++ ))
+      done
+      print -r -- ":: moved $n gif(s) -> $gifdir"
+      (( skipped )) && print -r -- ":: $skipped skipped"
+      return 0
+    fi
+    local -a bdirs
+    bdirs=( $d/${base}_<->(N/) )
+    if (( ${#bdirs} == 0 )); then
+      print -u2 -- ":: no ${base}_<N>/ batch dirs in $d — nothing to undo"
+      return 3
+    fi
+    local -i moved=0 clash=0 gone=0 kept=0
+    local bd
+    for bd in $bdirs; do
+      rm -rf "$bd/.seq"
+      local -a fr
+      fr=( $bd/frame_<->.*(N) )
+      for f in $fr; do
+        dst="$d/${f:t}"
+        if [[ -e $dst ]]; then
+          print -u2 -- "!! ${f:t} already in ${d:t}/ — left in ${bd:t}/"
+          (( clash++ ))
+          continue
+        fi
+        mv "$f" "$dst" || return 1
+        (( moved++ ))
+      done
+      local -a rest
+      rest=( $bd/*(ND) )
+      if (( ${#rest} == 0 )); then
+        rmdir "$bd" && (( gone++ ))
+      else
+        print -u2 -- "!! ${bd:t}/ still holds ${#rest} item(s) — kept"
+        (( kept++ ))
+      fi
+    done
+    print -r -- ":: $moved frame(s) restored to $d"
+    (( clash )) && print -r -- ":: $clash name clash(es) left in place"
+    (( gone ))  && print -r -- ":: $gone batch dir(s) removed"
+    (( kept ))  && print -r -- ":: $kept batch dir(s) kept (not empty)"
+    local -a gifs
+    gifs=( $outdir/${base}_<->.gif(N) )
+    if (( ${#gifs} )); then
+      local ans=""
+      case ${(L)${GB_UNDO_GIFS:-}} in
+        delete|rm|y|yes) ans=y ;;
+        keep|n|no)       ans=n ;;
+        *) [[ -t 0 ]] && read "ans?ungiffle: also delete ${#gifs} gif(s) in ${outdir:t}/? [y/N]: " ;;
+      esac
+      if [[ $ans == [Yy]* ]]; then
+        rm -f $gifs
+        print -r -- ":: removed ${#gifs} gif(s)"
+      else
+        print -r -- ":: kept ${#gifs} gif(s)  (GB_UNDO_GIFS=delete to stop asking)"
+      fi
+    fi
+    return 0
+  }
+  giffle_menu(){
+    comment(){
+      :
+      # The front door: verb parsing, the action picker, and the multi-dir sweep.
+      #   giffle_menu [verb] [dir ...]
+    }
+    emulate -L zsh
+    setopt local_options null_glob
+    typeset -ga _m_act=( batch predict stats undo collect )
+    typeset -ga _m_name=( giffle "predict" "stats" ungiffle "collect gifs" )
+    typeset -ga _m_desc=(
+      "batch the frames dir into gifs"
+      "predict only — move nothing, encode nothing"
+      "what the history log has learned"
+      "undo — move every batch dir's frames back"
+      "file finished gifs into Gifs/"
+    )
+    _m_run(){
+      local a=$1 d=$2
+      case $a in
+        batch)   giffle "$d" ;;
+        predict) GB_DRYRUN=1 giffle "$d" ;;
+        stats)   _gb stats "$d" ;;
+        undo)    ungiffle "$d" ;;
+        collect) ungiffle -c "$d" ;;
+        *)       print -u2 -- "giffle_menu: unknown action: $a"; return 2 ;;
+      esac
+    }
+    _m_pick(){
+      comment(){
+        :
+        # Echoes the chosen action token on stdout; the menu itself goes to
+        # stderr, because the caller reads stdout through $( ) and a prompt
+        # written there would come back as part of the answer.
+        # One array drives both the printed list and the dispatch, so adding an
+        # action is one word appended, not a menu line plus a case arm that can
+        # drift apart. keys[(Ie)C] is the reverse subscript: index of a value, 0
+        # when absent, which is the error check for free. (e) matters — without
+        # it someone typing a glob character silently selects another entry.
+      }
+      local -a keys=( {A..Z} )
+      local what=$1 choice
+      local -i i n
+      print -u2 -r -- ""
+      print -u2 -r -- "What would you like to do${what:+ with $what}?"
+      for (( i = 1; i <= $#_m_act; i++ )); do
+        printf "  %s. %-14s %s\n" "${keys[i]}" "${_m_name[i]}" "${_m_desc[i]}" >&2
+      done
+      print -u2 -n -- "Selection: "
+      read -r choice || return 1
+      n=${keys[(Ie)${choice[1]:u}]}
+      if (( n == 0 || n > $#_m_act )); then
+        print -u2 -- "giffle: no such option: $choice"
+        return 1
+      fi
+      print -r -- "${_m_act[n]}"
+      return 0
+    }
+    _m_sweep(){
+      comment(){
+        :
+        # One action over many dirs. rc 3 from a leaf means "nothing to do" and
+        # counts as a skip; anything else nonzero is REPORTED AND STEPPED OVER,
+        # never fatal — losing dir 4 of 30 should not cost you the other 26.
+      }
+      local a=$1; shift
+      local -a dirs=()
+      local x d
+      for x in "$@"; do
+        d=$(_gb dir "$x") || continue
+        dirs+=( "$d" )
+      done
+      (( ${#dirs} )) || { print -u2 -- "!! no usable directory given"; return 1 }
+      local -i ok=0 fail=0 skip=0 i=0 rc=0
+      for d in $dirs; do
+        (( i++ ))
+        if (( ${#dirs} > 1 )); then
+          print -r -- ""
+          print -r -- "━━━ [$i/${#dirs}] ${d} ━━━"
+        fi
+        _m_run "$a" "$d"
+        rc=$?
+        case $rc in
+          0) (( ok++ )) ;;
+          3) (( skip++ )) ;;
+          *) (( fail++ )); print -u2 -- "!! ${a} failed on ${d} (rc $rc) — continuing" ;;
+        esac
+      done
+      if (( ${#dirs} > 1 )); then
+        print -r -- ""
+        print -r -- ":: ${a}: ${ok} ok, ${skip} skipped, ${fail} failed across ${#dirs} dir(s)"
+      fi
+      (( fail == 0 ))
+    }
+    _m_help(){
+      print -r -- "usage: giffle [verb] [dir ...]"
+      print -r -- ""
+      print -r -- "  giffle | batch     batch the frames dir(s) into gifs"
+      print -r -- "  ungiffle | undo    move every batch dir's frames back"
+      print -r -- "  predict | dry      print the plan, move nothing, encode nothing"
+      print -r -- "  stats              what the history log has learned"
+      print -r -- "  collect | gifs     file finished gifs into <dir>/Gifs/"
+      print -r -- "  menu               pick an action interactively"
+      print -r -- ""
+      print -r -- "  no verb, no dirs -> menu"
+      print -r -- "  no verb, dirs    -> asks once which action, applies it to all"
+      print -r -- "  verb, many dirs  -> runs on each:  giffle giffle *(/)"
+      print -r -- ""
+      print -r -- "  size knobs: GB_TARGET_MB=$GB_TARGET_MB  GB_MIN_MB=$GB_MIN_MB  GB_MAX_MB=$GB_MAX_MB"
+      print -r -- "  rate      : GB_FPS=$GB_FPS"
+      return 0
+    }
+    _m_interactive(){
+      comment(){
+        :
+        # No verb and no dirs: ask for the dir, show what is in it, then pick.
+      }
+      local d a
+      d=$(_gb ask "$1") || return 1
+      local base=$(_gb base "$d")
+      local -a loose bdirs gifs
+      loose=( $d/frame_<->.*(N) )
+      bdirs=( $d/${base}_<->(N/) )
+      gifs=( $d/${base}_<->.gif(N) )
+      print -r -- ""
+      print -r -- "  ${d}"
+      print -r -- "  ${#loose} loose frame(s), ${#bdirs} batch dir(s), ${#gifs} gif(s)"
+      a=$(_m_pick) || return 1
+      print -r -- ":: running ${a} on ${d}"
+      _m_run "$a" "$d"
+    }
+    main_exec(){
+      comment(){
+        :
+        # Verb first if there is one, otherwise the args are all dirs. A bare
+        # list of dirs asks ONCE which action and applies it to every one —
+        # `giffle *(/)` shouldn't mean thirty menus, and it shouldn't silently
+        # pick the destructive action either.
+      }
+      local a=""
+      case ${(L)1} in
+        giffle|batch|b|run)     a=batch   ; shift ;;
+        ungiffle|undo|u)        a=undo    ; shift ;;
+        predict|dry|dryrun|p)   a=predict ; shift ;;
+        stats|log|s)            a=stats   ; shift ;;
+        collect|gifs|c)         a=collect ; shift ;;
+        menu|m)                 a=menu    ; shift ;;
+        help|-h|--help)         _m_help   ; return 0 ;;
+      esac
+      if (( $# == 0 )); then
+        [[ -z $a || $a == menu ]] && { _m_interactive; return $? }
+        _m_run "$a" ""
+        return $?
+      fi
+      [[ $a == menu ]] && { _m_interactive "$1"; return $? }
+      if [[ -z $a ]]; then
+        local pretty="these $# dir(s)"
+        (( $# == 1 )) && pretty="${1:t}"
+        a=$(_m_pick "$pretty") || return 1
+      fi
+      _m_sweep "$a" "$@"
+    }
+    main_exec "$@"
+  }
+  giffle_menu "$@"
 }
 _giffle2(){
   _mk_frames(){
@@ -375,50 +1038,32 @@ _giffle2(){
   }
   main_exec && open -a Terminal
 }
-
-to_mp4_for_dir(){
-  setopt localoptions extended_glob
-  m4v=(*.m4v(N)); m4vcount="${#m4v}" ; mov=(*.mov(N)); movcount="${#mov}" ;  mp4=(*.mp4(N)); mp4count="${#mp4}" ; tcount=$(( ${#movcount} + ${#m4vcount} + ${#mp4count} ))
-  countsum(){ blue_grey mp4count && blue_grey movcount && blue_grey m4vcount && blue_grey tcount ; }
-  countsum
-  for f in *.(mp4|mov|m4v); do
-    # Since your glob handles all three, adjust your check if needed:
-    if [[ ${f:e} == "mp4" ]]; then
-      (( n++ ))
-    else
-      echo "$f"
-      to_mp4 "$f"
-      [[ -f "${f:r}.mp4" ]] && rm -- "$f"
-    fi
-  done
-  countsum
-  echo "Skipped $n mp4 files"
-}
 f_dwnld_async(){
-  # Usage: _f_dwnld <input_file> <completed_file> <output_dir>
-  # [semaphore] [connector] [login=T] Same calling convention as
-  # dwnld_async. 
-  # NOTE: connector_limit is accepted for interface compatibility, 
-    # but isn't currently used because each download is a separate ffmpeg
-    # process. 
-  # login=T is also accepted. (login=[[T|true|1|y|yes|on]])
-    # Optional login flag can be in ANY position 
-    # However, since each pasted cURL already contains its cookies/headers, 
-    # the current ffmpeg downloader doesn't need Selenium login. 
   local login_mode=0 
   local -a _args=() 
-  local _a 
-  for _a in "$@"; do
-    if [[ "${(L)_a}" == login=* ]]; then case "${(L)${_a#*=}}" in t|true|1|y|yes|on) login_mode=1 ;; esac && continue; fi
-    _args+=("$_a")
+  local _a
+  for _a in "$@"
+  do
+    if [[ "${(L)_a}" == login=* ]]
+    then
+      case "${(L)${_a#*=}}" in
+        (t | true | 1 | y | yes | on) login_mode=1  ;;
+      esac && continue
+    fi
+    _args+=("$_a") 
   done
   set -- "${_args[@]}"
-  local input_file="$1"; completed_file="$2"; output_dir="$3"; semaphore_limit="${4:-10}"; connector_limit="${5:-20}"
-  local retries=3   # Internal setting; not part of the public argument interface.
-  local scraper="/tmp/f_dwnld_$$.py"
-  [[ -f "$input_file" ]] || { echo "_f_dwnld: input file not found: $input_file" && return 1 }
-  mkdir -p "$output_dir" && touch "$completed_file" 
-#   open "$input_file"  # Open the input file so you can paste the copied cURLs into it.
+  local input_file="$1" 
+  completed_file="$2" 
+  output_dir="$3" 
+  semaphore_limit="${4:-10}" 
+  connector_limit="${5:-20}" 
+  local retries=3 
+  local scraper="/tmp/f_dwnld_$$.py" 
+  [[ -f "$input_file" ]] || {
+    echo "_f_dwnld: input file not found: $input_file" && return 1
+  }
+  mkdir -p "$output_dir" && touch "$completed_file"
   read "ignore?Click enter once you have pasted/saved all the cURLs... "
   qte && sleep 0.25
   cat > "$scraper" <<'PYSCRIPT'
@@ -1251,8 +1896,8 @@ if __name__ == "__main__":
         )
     )
 PYSCRIPT
-  python3 "$scraper"  "$input_file" "$completed_file" "$output_dir" "$semaphore_limit" "$retries" 
-  local rc=$?
+  python3 "$scraper" "$input_file" "$completed_file" "$output_dir" "$semaphore_limit" "$retries"
+  local rc=$? 
   rm -f "$scraper" && echo "Done with _f_dwnld." && return $rc
 }
 v3(){
@@ -6226,4 +6871,1943 @@ tmp_scrpt
     main_exec
   }
   main_menu
+}
+make_postable() {
+  shopt -s extglob
+  for f in *.(mp4|mov|m4v); do
+    [[ -e "$f" ]] || continue
+    local ext="${f:e}"
+    if [[ "$ext" == "m4v" || "$ext" == "mov" ]]; then echo "Skipping .$ext file: $f" && continue
+    elif [[ "${f: -5}" == ".part" ]]; then echo "Skipping partial file: $f" && continue
+    else
+      local size_bytes
+      size_bytes=$(stat -c%s -- "$f" 2>/dev/null || stat -f %z -- "$f" 2>/dev/null)
+      [[ -z "$size_bytes" ]] && continue
+
+      local size_mb=$(( size_bytes / 1000000 ))
+
+      if (( size_mb >= 1000 )); then
+        local duration
+        duration=$(ffprobe -v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 -- "$f")
+        
+        local half_dur
+        half_dur=$(awk "BEGIN {print int(($duration / 2.0) + 0.5)}")
+        duration=$(awk "BEGIN {print int($duration + 0.5)}")
+
+        local start_1="0s"
+        local start_2="${half_dur}s"
+        local end_1="${half_dur}s"
+        local end_2="${duration}s"
+
+        printf "${blue}%-10s${grey} %s${reset}\n" "\$f:" "$f"
+        printf "${blue}%-10s${grey} %s${reset}\n" "start_1:" "$start_1"
+        printf "${blue}%-10s${grey} %s${reset}\n" "start_2:" "$start_2"
+        printf "${blue}%-10s${grey} %s${reset}\n" "end_1:" "$end_1"
+        printf "${blue}%-10s${grey} %s${reset}\n" "end_2:" "$end_2"
+        
+        _echo white "segmenting ${f}"
+        segment "$f" "$start_1" "$end_1" 2> /dev/null
+        segment "$f" "$start_2" "$end_2" 2> /dev/null
+        rm -- "$f"
+      fi
+    fi
+  done
+}
+open_ten_gifs(){
+  for d in *(/); do
+    for f in $d/${d:t}_<->.gif(N.n); do
+      new="$d/${${f:t}#${d:t}_}"
+      [[ -e $new ]] && { print -u2 "!! exists, skipping: $new"; continue }
+      mv -- "$f" "$new"
+    done
+  done
+  comment(){
+    :
+    # ---------------------------------------------------------------------------
+    # open_gifs [dir ...]
+    #   Walks $basedir, and for every dir holding <N>.gif files, opens them in
+    #   gci in batches of $OG_BATCH, pausing between batches. After each dir it
+    #   waits while you sort the gifs by hand into <dir>/gg and <dir>/ngg.
+    #
+    #   The gifs are the output of `_giffle giffle` renamed down to bare numbers
+    #   (940e7c-..._12.gif -> 12.gif), so the glob is <->.gif and the sort is
+    #   numeric — 1,2,...,10 rather than 1,10,2.
+    #
+    #   OG_BASEDIR=path    default $seven/epic/Has_Gifs
+    #   OG_BATCH=10        gifs opened per batch
+    #   OG_SORT=0          skip the "sort into gg/ngg" pause
+    #   rc 3 = nothing to do
+    # ---------------------------------------------------------------------------
+  }
+  emulate -L zsh
+  setopt local_options null_glob
+  local basedir=${OG_BASEDIR:-$seven/epic/Has_Gifs}
+  local -i batch=${OG_BATCH:-10}
+  local c0="${c0}" c1="${c12}" c2="${CLR[21]}" c3="${c10}"
+  _og_open(){
+    comment(){
+      :
+      # Chrome directly, ONE invocation, tabs in argument order. Not gci: its
+      # -f flag takes a single path, so a batch meant ten disowned launches
+      # racing each other (tabs came up 3,5,9,8,2,1,10,6,4,7).
+      # Profile flags mirror gci's so this shares the same persistent profile
+      # and lands in the same window rather than starting a second instance.
+    }
+    local chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    local profile="${GCI_PROFILE:-$HOME/.cache/gci_chrome_profile}"
+    local -a urls
+    local f
+    (( $# )) || { print -u2 -- "!! _og_open: no files given"; return 1 }
+    for f in "$@"; do urls+=( "file://${f:A}" ); done
+    print -r -- "  ${c1}opening ${#urls} file(s)${c0}"
+    "$chrome" --user-data-dir="$profile" --no-first-run \
+              --no-default-browser-check "${urls[@]}" >/dev/null 2>&1 &!
+  }                                             # Opens one batch, one Chrome invocation
+  _og_batches(){
+    comment(){
+      :
+      # "${(@)files[i,j]}" — the (@) is load-bearing. A quoted array SLICE
+      # without it joins to ONE word, so gci got all ten paths glued together
+      # as a single filename and $# inside _og_open reported 1.
+    }
+    local d=$1
+    local -a files
+    local -i total start end
+    files=( $d/<->.gif(N.n) )
+    total=$#files
+    (( total )) || { print -u2 -- ":: no <N>.gif in $d"; return 3 }
+    print -r -- "${c1}$d${c0}: ${c2}${total}${c0} gif(s), ${c2}$(( (total + batch - 1) / batch ))${c0} batch(es)"
+    for (( start = 1; start <= total; start += batch )); do
+      end=$(( start + batch - 1 ))
+      (( end > total )) && end=$total
+      _og_open "${(@)files[start,end]}"
+      (( end < total )) && read "?  ${c2}Enter for next batch (${end}/${total}): ${c0}"
+    done
+    return 0
+  }                                          # Walks one dir's gifs in slices of $batch
+
+  _og_sort(){
+    local d=$1
+    (( ${OG_SORT:-1} )) || return 0
+    mkdir -p -- "$d/gg" "$d/ngg" || return 1
+    print -r -- "  ${c1}sort them into:${c0}"
+    print -r -- "    ${c2}$d/gg${c0}"
+    print -r -- "    ${c2}$d/ngg${c0}"
+    read "?  ${c2}Enter once finished: ${c0}"
+    return 0
+  }                                             # Makes gg/ngg and waits on you
+
+  _og_dirs(){
+    comment(){
+      :
+      # No args = every dir under $basedir. gg/ngg are our own output and hold
+      # the same <N>.gif names, so a second run would re-open what you already
+      # sorted — skip them.
+    }
+    local x d
+    typeset -ga _og_targets=()
+    if (( $# )); then
+      for x in "$@"; do
+        d=${x%/}
+        [[ -d $d ]] || { print -u2 -- "!! not a directory: $x"; continue }
+        _og_targets+=( "$d" )
+      done
+    else
+      for d in $basedir/*(/N); do
+        [[ ${d:t} == (gg|ngg) ]] && continue
+        _og_targets+=( "$d" )
+      done
+    fi
+    (( ${#_og_targets} ))
+  }                                             # Fills _og_targets[]
+
+  main_exec(){
+    local d
+    local -i ok=0 skip=0 i=0
+    [[ -d $basedir ]] || { print -u2 -- "!! no such directory: $basedir"; return 1 }
+    _og_dirs "$@" || { print -u2 -- "!! nothing to open under $basedir"; return 3 }
+    for d in "${_og_targets[@]}"; do
+      (( i++ ))
+      print -r -- ""
+      print -r -- "━━━ [$i/${#_og_targets}] ${d:t} ━━━"
+      if _og_batches "$d"; then
+        _og_sort "$d" && (( ok++ ))
+      else
+        (( skip++ ))
+      fi
+    done
+    print -r -- ""
+    print -r -- "${c3}done — ${ok} dir(s) processed, ${skip} skipped${c0}"
+    return 0
+  }                                             # Executes
+  main_exec "$@"
+}
+gifdir_reorg(){
+  _show_colors
+  z="${c0}"; y="${c12}"; x="${c21}"; w="${c20}"; v="${c4}"; u"${c2}"; 
+  for d in *(/); do
+    f="$d/${d}_1.gif"
+    comment(){
+      :
+#     printf "\n${y}\$d contains \$f\!" 
+#     printf "\n  ${y}\${f}:   ${x}${f}"
+#     printf "\n  ${y}\$d:     ${x}$d"
+#     printf "\n  ${y}\${f:h}: ${x}${f:h}"
+#     printf "\n  ${y}\${f:t}: ${x}${f:t}"
+#     printf "\n  ${y}\${f:r}: ${x}${f:r}\n"
+#     printf "${z}\${f:h}${w} PLUS "
+    }
+    n_gif_loop(){
+      for f in $d/*.jpg(N); do
+        new_gpa="No_Gifs"; new_dad="${new_gpa}/${f:h}"; new_kid="${new_dad}/${f}"
+        mkdir -p $new_gpa $new_dad
+        printf "${y}Variable derrivation:                                       Other interesting expansions:${x}\n  ${x}new_gpa=${w}\"Has_Gifs             ${x}\${f:t}: ${w}${f:t}\n  ${x}new_dad=${w}\"\${new_gpa}/\${f:h}\"                                       ${x}\${\${f:t}##*_}: ${w}${${f:t}##*_}\n  ${x}_suffix=${w}\"\${\${f:t}##*_}\"                                            ${x}\${\${f:t}#*_}: ${w}${${f:t}#*_}\n  ${x}new_kid=${w}\"Has_Gifs/\${f:t}/\${\${f:t}##*_}\"                             ${x}\${\${f:t:r}##*_}: ${w}${${f:t:r}##*_}\n${v}∴ new_kid=\"\${new_dad}/\${_suffix}\n${z}Moving \$f ⮕  ${v}\$new_kid        ${w}(${new_kid})${z}\n\n"
+        # printf "\n${y}\${____REPLACE____}: ${x}${____REPLACE____}"
+        # printf "\n${z}Variable definitions listed here:\n  " && printf "${x}new_gpa=${w}" && printf '"Has_Gifs"\n' && printf "${x}new_dad=${w}" && printf '"${new_gpa}/${f:h}"\n' && printf "${x}suffix=${w}" && printf '"${${f:t}##*_}"\n' && printf "${x}{new_kid}=${w}" && printf '"${new_dad}/${_suffix}"\n'
+        mv $f ${new_kid}
+      done
+    }
+    y_gif_loop(){
+      comment(){
+        :
+#       # alternatives for f in ...
+#         # $d/*_<->.pdf(N); do
+#         # or
+#         # setopt extendedglob 
+#         # $d/*_[0-9]#.pdf(N); do
+#         # or 
+#         # $d/*_[0-9]+.gif(N); do 
+#         # or
+#         # $d/232391031-cc72d5d0ea54044ee1ccfc06f124f07e_24.gif(N); do
+      }
+      for f in $d/*.jpg(N); do
+        comment(){
+          :
+#         # alternatives for f in ...
+#         # $d/*_<->.pdf(N); do
+#         # or
+#         # setopt extendedglob 
+#         # $d/*_[0-9]#.pdf(N); do
+#         # or 
+#         # $d/*_[0-9]+.gif(N); do 
+#         # or
+#         # $d/232391031-cc72d5d0ea54044ee1ccfc06f124f07e_24.gif(N); do
+        }
+        new_gpa="Has_Gifs"; new_dad="${new_gpa}/${f:h}"; suffix="${${f:t}##*_}"; new_kid="${new_dad}/${suffix}"
+        printf "${y}Variable derrivation:                                       Other interesting expansions:${x}\n  ${x}new_gpa=${w}\"Has_Gifs             ${x}\${f:t}: ${w}${f:t}\n  ${x}new_dad=${w}\"\${new_gpa}/\${f:h}\"                                       ${x}\${\${f:t}##*_}: ${w}${${f:t}##*_}\n  ${x}_suffix=${w}\"\${\${f:t}##*_}\"                                            ${x}\${\${f:t}#*_}: ${w}${${f:t}#*_}\n  ${x}new_kid=${w}\"Has_Gifs/\${f:t}/\${\${f:t}##*_}\"                             ${x}\${\${f:t:r}##*_}: ${w}${${f:t:r}##*_}\n\n${v}∴ new_kid=\"\${new_dad}/\${_suffix}\n${z}Moving \$f ⮕  \$new_kid        ${w}(${new_kid})${z}\n\n"
+        printf "${y}Variable derrivation:                                       Other interesting expansions:${x}\n  ${x}new_gpa=${w}\"Has_Gifs             ${x}\${f:t}: ${w}${f:t}\n  ${x}new_dad=${w}\"\${new_gpa}/\${f:h}\"                                       ${x}\${\${f:t}##*_}: ${w}${${f:t}##*_}\n  ${x}_suffix=${w}\"\${\${f:t}##*_}\"                                            ${x}\${\${f:t}#*_}: ${w}${${f:t}#*_}\n  ${x}new_kid=${w}\"Has_Gifs/\${f:t}/\${\${f:t}##*_}\"                             ${x}\${\${f:t:r}##*_}: ${w}${${f:t:r}##*_}\n\n${v}∴ new_kid=\"\${new_dad}/\${_suffix}\n${z}Moving \$f ⮕  \$new_kid        ${w}(${new_kid})${z}\n\n"
+        # printf "\n${y}\${____REPLACE____}: ${x}${____REPLACE____}"
+        # printf "\n${z}Variable definitions listed here:\n  " && printf "${x}new_gpa=${w}" && printf '"Has_Gifs"\n' && printf "${x}new_dad=${w}" && printf '"${new_gpa}/${f:h}"\n' && printf "${x}suffix=${w}" && printf '"${${f:t}##*_}"\n' && printf "${x}{new_kid}=${w}" && printf '"${new_dad}/${_suffix}"\n'
+        mv $f ${new_dad}
+      done
+    }
+    if [[ ! -f "$f" ]]; then n_gif_loop; fi
+    if [[ -f "$f" ]]; then y_gif_loop; fi
+  done
+  echo "${z}Zz\n${y}Yy\n${x}Xx\n${w}Ww\n${v}Vv\n${u}Uu"
+}
+gifs_open_ten(){
+  for d in *(/); do
+    for f in $d/${d:t}_<->.gif(N.n); do
+      new="$d/${${f:t}#${d:t}_}"
+      [[ -e $new ]] && { print -u2 "!! exists, skipping: $new"; continue }
+      mv -- "$f" "$new"
+    done
+  done
+  comment(){
+    :
+    # ---------------------------------------------------------------------------
+    # open_gifs [dir ...]
+    #   Walks $basedir, and for every dir holding <N>.gif files, opens them in
+    #   gci in batches of $OG_BATCH, pausing between batches. After each dir it
+    #   waits while you sort the gifs by hand into <dir>/gg and <dir>/ngg.
+    #
+    #   The gifs are the output of `giffle giffle` renamed down to bare numbers
+    #   (940e7c-..._12.gif -> 12.gif), so the glob is <->.gif and the sort is
+    #   numeric — 1,2,...,10 rather than 1,10,2.
+    #
+    #   OG_BASEDIR=path    default $seven/epic/Has_Gifs
+    #   OG_BATCH=10        gifs opened per batch
+    #   OG_SORT=0          skip the "sort into gg/ngg" pause
+    #   rc 3 = nothing to do
+    # ---------------------------------------------------------------------------
+  }
+  emulate -L zsh
+  setopt local_options null_glob
+  local basedir=${OG_BASEDIR:-$seven/epic/Has_Gifs}
+  local -i batch=${OG_BATCH:-10}
+  local c0="${c0}" c1="${c12}" c2="${c21}" c3="${c10}"
+  _og_open(){
+    comment(){
+      :
+      # Chrome directly, ONE invocation, tabs in argument order. Not gci: its
+      # -f flag takes a single path, so a batch meant ten disowned launches
+      # racing each other (tabs came up 3,5,9,8,2,1,10,6,4,7).
+      # Profile flags mirror gci's so this shares the same persistent profile
+      # and lands in the same window rather than starting a second instance.
+    }
+    local chrome="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+    local profile="${GCI_PROFILE:-$HOME/.cache/gci_chrome_profile}"
+    local -a urls
+    local f
+    (( $# )) || { print -u2 -- "!! _og_open: no files given"; return 1 }
+    for f in "$@"; do urls+=( "file://${f:A}" ); done
+    print -r -- "  ${c1}opening ${#urls} file(s)${c0}"
+    "$chrome" --user-data-dir="$profile" --no-first-run \
+              --no-default-browser-check "${urls[@]}" >/dev/null 2>&1 &!
+  }                                             # Opens one batch, one Chrome invocation
+  _og_batches(){
+    comment(){
+      :
+      # "${(@)files[i,j]}" — the (@) is load-bearing. A quoted array SLICE
+      # without it joins to ONE word, so gci got all ten paths glued together
+      # as a single filename and $# inside _og_open reported 1.
+    }
+    local d=$1
+    local -a files
+    local -i total start end
+    files=( $d/<->.gif(N.n) )
+    total=$#files
+    (( total )) || { print -u2 -- ":: no <N>.gif in $d"; return 3 }
+    print -r -- "${c1}$d${c0}: ${c2}${total}${c0} gif(s), ${c2}$(( (total + batch - 1) / batch ))${c0} batch(es)"
+    for (( start = 1; start <= total; start += batch )); do
+      end=$(( start + batch - 1 ))
+      (( end > total )) && end=$total
+      _og_open "${(@)files[start,end]}"
+      (( end < total )) && read "?  ${c2}Enter for next batch (${end}/${total}): ${c0}"
+    done
+    return 0
+  }                                          # Walks one dir's gifs in slices of $batch
+
+  _og_sort(){
+    local d=$1
+    (( ${OG_SORT:-1} )) || return 0
+    mkdir -p -- "$d/gg" "$d/ngg" || return 1
+    print -r -- "  ${c1}sort them into:${c0}"
+    print -r -- "    ${c2}$d/gg${c0}"
+    print -r -- "    ${c2}$d/ngg${c0}"
+    read "?  ${c2}Enter once finished: ${c0}"
+    return 0
+  }                                             # Makes gg/ngg and waits on you
+
+  _og_dirs(){
+    comment(){
+      :
+      # No args = every dir under $basedir. gg/ngg are our own output and hold
+      # the same <N>.gif names, so a second run would re-open what you already
+      # sorted — skip them.
+    }
+    local x d
+    typeset -ga _og_targets=()
+    if (( $# )); then
+      for x in "$@"; do
+        d=${x%/}
+        [[ -d $d ]] || { print -u2 -- "!! not a directory: $x"; continue }
+        _og_targets+=( "$d" )
+      done
+    else
+      for d in $basedir/*(/N); do
+        [[ ${d:t} == (gg|ngg) ]] && continue
+        _og_targets+=( "$d" )
+      done
+    fi
+    (( ${#_og_targets} ))
+  }                                             # Fills _og_targets[]
+
+  main_exec(){
+    local d
+    local -i ok=0 skip=0 i=0
+    [[ -d $basedir ]] || { print -u2 -- "!! no such directory: $basedir"; return 1 }
+    _og_dirs "$@" || { print -u2 -- "!! nothing to open under $basedir"; return 3 }
+    for d in "${_og_targets[@]}"; do
+      (( i++ ))
+      print -r -- ""
+      print -r -- "━━━ [$i/${#_og_targets}] ${d:t} ━━━"
+      if _og_batches "$d"; then
+        _og_sort "$d" && (( ok++ ))
+      else
+        (( skip++ ))
+      fi
+    done
+    print -r -- ""
+    print -r -- "${c3}done — ${ok} dir(s) processed, ${skip} skipped${c0}"
+    return 0
+  }                                             # Executes
+  main_exec "$@"
+
+}
+group_frame_search(){ (( $# )) && frame_search -d "$@" || frame_search -d '*' ; }
+to_mp4_for_dir(){
+  setopt localoptions extended_glob
+  m4v=(*.m4v(N)); m4vcount="${#m4v}" ; mov=(*.mov(N)); movcount="${#mov}" ;  mp4=(*.mp4(N)); mp4count="${#mp4}" ; tcount=$(( ${#movcount} + ${#m4vcount} + ${#mp4count} ))
+  countsum(){ blue_grey mp4count && blue_grey movcount && blue_grey m4vcount && blue_grey tcount ; }
+  countsum
+  for f in *.(mp4|mov|m4v); do
+    # Since your glob handles all three, adjust your check if needed:
+    if [[ ${f:e} == "mp4" ]]; then
+      (( n++ ))
+    else
+      echo "$f"
+      to_mp4 "$f"
+      [[ -f "${f:r}.mp4" ]] && rm -- "$f"
+    fi
+  done
+  countsum
+  echo "Skipped $n mp4 files"
+}
+avif_all(){
+  # avif_all [ext ...]  — one .avif per media file in $PWD; skips ones already built
+  emulate -L zsh
+  setopt local_options null_glob
+  local -a exts=( mp4 mov m4v webm mkv avi gif webp )
+  (( $# )) && exts=( "$@" )
+  local e f n=0
+  for e in $exts; do
+    for f in *.$e(N.); do
+      local o=${f:r}.avif
+      if [[ -f $o ]] && (( ! ${AVIF_ALL_FORCE:-0} )); then
+        [[ $f -nt $o ]] || { print -- ":: skip ${f:t} ($o up to date)"; continue }
+        print -- ":: ${f:t} is newer than $o — rebuilding"
+      fi
+      avif "$f" && (( n++ )) || print -u2 -- "!! failed: $f"
+    done
+  done
+  print -- ":: $n file(s) converted"
+}
+aviffle(){
+  aviffle_ "$@"
+}
+aviffle_(){
+  comment(){
+    :
+    # usage: aviffle_ "$@"
+
+    # ---------------------------------------------------------------------------
+    # avifle — drain a frames dir into size-targeted animated AVIF batches
+    #          (the GIF sibling of this is giffle.zsh; same machinery, and the
+    #           two keep SEPARATE history logs because a k learned from a
+    #           palette codec means nothing to an AV1 encoder)
+    #   _avifle [verb] [dir ...]
+    #   verbs (first arg, optional):
+    #     avifle | batch     batch the frames dir(s) into avifs
+    #     unavifle | undo    move every batch dir's frames back into <dir>
+    #     predict | dry      print the plan, move nothing, encode nothing
+    #     stats              what the history log has learned
+    #     collect | avifs     file finished avifs into <dir>/Avifs/
+    #     menu               pick an action interactively
+    #     help
+    #   no verb, no dirs  -> the menu
+    #   no verb, dirs     -> asks ONCE which action, then applies it to all
+    #   verb, no dirs     -> prompts for one dir
+    #   verb, many dirs   -> runs on each in turn:   _avifle avifle *(/)
+    #   Skipping the menu is just giving it a verb:
+    #     _avifle avifle shot1
+    #     _avifle avifle *(/)
+    #   or source the file once (source ./avifle.zsh help) and call avifle /
+    #   unavifle / _ab stats directly — one dir each.
+    # FOUR PARTS
+    #   _ab          shared utilities, dispatched on a leading op word
+    #   avifle       one dir -> avifs        (probe, predict, batch, encode, log)
+    #   unavifle     one dir -> undone      (-c files the avifs instead)
+    #   avifle_menu  verbs, the action picker, and the multi-dir sweep
+    #   Helpers used by only one of those live INSIDE it, nested + main_exec.
+    #   Note zsh makes nested definitions global once the outer function runs,
+    #   so _a_encode and friends will exist in your shell afterwards — the _a_
+    #   prefix is there to keep that from colliding with anything.
+    # HOW A BATCH WORKS
+    #   1. predict how many frames make a ~AB_TARGET_MB avif, from a coefficient
+    #      learned off the history log (this dir first, then global, then a guess)
+    #   2. MOVE that many frames out of <dir> into <dir>/<base>_N/, original
+    #      names kept; a hidden .seq/ of relative symlinks gives ffmpeg the
+    #      contiguous frame_%06d run it needs
+    #   3. encode, measure, move frames in or out until the avif lands in
+    #      [AB_MIN_MB, AB_MAX_MB] as close under target as it can
+    #   4. write <dir>/<base>_N.avif, log the result, loop
+    #   5. stop when <dir> has no loose frames left
+    # ONE HONEST CAVEAT
+    #   The predictor assumes bytes ~= frames * k * megapixels. That is close to
+    #   exact for GIF, where every frame is independently palette-coded. AV1 has
+    #   inter-frame prediction, so a longer batch amortises its keyframes and the
+    #   cost per frame FALLS as the batch grows — the linear model therefore
+    #   under-predicts how many frames fit, usually by a little, occasionally by
+    #   a lot on very static footage. The convergence loop absorbs it (that is
+    #   what the extra attempts are for) and k self-corrects once batches of a
+    #   similar length are in the log. Keep AB_GOP fixed and the drift stays small.
+    #   The frames MOVE, so the loop condition is just "any frames left in the
+    #   parent" — it cannot drift out of sync with the disk, and an interrupted
+    #   run resumes exactly where it stopped. unavifle puts it all back.
+    # LOGS
+    #   forever :  $AB_LOG_DIR/history.tsv   (one row per finished batch)
+    #   per run :  $AB_LOG_DIR/runs/<stamp>_<base>.log
+    # OTHER TUNABLES (the size knobs are the typeset block below)
+    #   AB_CPU_USED=6    libaom speed when libsvtav1 is unavailable
+    #   AB_PIXFMT=yuv420p
+    #   AB_MAX_ATTEMPTS=5   AB_OUT_DIR=path   AB_AVIF_DIR=path
+    #   AB_K_DEFAULT=15000     bytes per frame per megapixel, cold-start guess
+    #                          (AV1 runs far lighter than a GIF palette, so this
+    #                           is nowhere near the GIF number)
+    #   AB_HISTORY_WINDOW=40   how many past rows feed the median
+    #   AB_DRYRUN=1            predict only
+    #   AB_UNDO_AVIFS=delete|keep   answer unavifle's prompt without asking
+    #   There is no copy mode: the batch dir holds the ONLY copy of its frames.
+    #   To keep the originals, cp -R the dir before running.
+    # ---------------------------------------------------------------------------
+  }
+  # ── the knobs ──────────────────────────────────────────────────────────────
+  # Edit these, or override per run:  AB_TARGET_MB=12 _avifle avifle <dir>
+  typeset -g AB_TARGET_MB=${AB_TARGET_MB:-15}   # aim for this
+  typeset -g AB_MAX_MB=${AB_MAX_MB:-20}      # never accept above this
+  typeset -g AB_MIN_MB=${AB_MIN_MB:-7}      # under this is only kept as a tail
+  typeset -g AB_CRF=${AB_CRF:-30}         # AV1 quality; lower = better + bigger
+  typeset -g AB_PRESET=${AB_PRESET:-6}      # libsvtav1 0 slow .. 13 fast
+  typeset -g AB_GOP=${AB_GOP:-120}         # keyframe interval, kept FIXED so k
+  typeset -g AB_FPS=${AB_FPS:-auto} # stays comparable between batches
+  # 30 | 15 | 10 | auto  (auto = probe a sibling video, else 30). Rate changes
+  #  DURATION, not size: same frames, same bytes — decimate the dir if you want fewer.                                  
+  # ───────────────────────────────────────────────────────────────────────────
+  typeset -g AB_LOG_DIR=${AB_LOG_DIR:-$HOME/.avif_batcher}
+  typeset -g AB_HISTORY=${AB_HISTORY:-$AB_LOG_DIR/history.tsv}
+  typeset -g AB_HDR=$'ts\tdir\tbatch\twidth\theight\tmpx\text\tfps\tenc\tpreset\tcrf\tframes\tbytes\tbpf\tk\tattempts\tstatus'
+  _ab(){
+    comment(){
+      :
+      # _ab <op> [args] — the things more than one of the three needs.
+      #   say <text>         echo, and append to the run log if one is open
+      #   mb <bytes>         bytes -> "12.34"
+      #   bytes <file>       size in bytes
+      #   dir <path>         normalise + validate a dir argument (no prompting:
+      #                      a prompt inside $( ) comes back as the answer)
+      #   ask [path]         prompt when empty, then dir
+      #   base <dir>         the dir's own name, "." resolved
+      #   isbatch <dir>      true if this is a finished <name>_<N>/ batch dir
+      #   dims <image>       WxH
+      #   fps <rate>         snap to a whole-centisecond delay
+      #   nframes <t> <k> <mpx>   how many frames fit the target
+      #   loginit            create the log dir + header
+      #   log <13 fields>    append a history row, set _ab_last_k
+      #   k <dir> <colors> <lossy>   prints "<k> <where it came from>"
+      #   stats [dir]        print what the log has learned
+    }
+    emulate -L zsh
+    setopt local_options null_glob
+    local op=${1:-}
+    (( $# )) && shift
+    case $op in
+      say)
+        print -r -- "$@"
+        [[ -n ${_ab_runlog:-} ]] && print -r -- "$@" >> "$_ab_runlog"
+        return 0 ;;
+      mb)
+        printf '%.2f' $(( $1 / 1048576.0 ))
+        return 0 ;;
+      bytes)
+        zmodload -F zsh/stat b:zstat 2>/dev/null
+        local -a s
+        zstat -A s +size "$1" 2>/dev/null || { print -r -- 0; return 1 }
+        print -r -- "${s[1]}"
+        return 0 ;;
+      dir)
+        local d=$1 q=$'\x27\x22'
+        d=${${d#[$q]}%[$q]}
+        d=${d## }; d=${d%% }
+        d=${~d}
+        [[ $d == -* ]] && d="./$d"
+        d=${d%/}
+        [[ -d $d ]] || { print -u2 -- "!! not a directory: $d"; return 1 }
+        print -r -- "$d"
+        return 0 ;;
+      ask)
+        local d=$1
+        if [[ -z $d ]]; then
+          read "d?frames dir (blank = current dir): " || return 1
+          [[ -z $d ]] && d=.
+        fi
+        _ab dir "$d"
+        return $? ;;
+      base)
+        [[ $1 == "." ]] && { print -r -- ${PWD:t}; return 0 }
+        print -r -- ${1:t}
+        return 0 ;;
+      isbatch)
+        comment(){
+          :
+          # `avifle *(/)` globs the batch dirs too, and they are full of
+          # frame_*.jpg — without this a second sweep re-batches shot_1/ into
+          # shot_1_1/ and buries the frames one level deeper.
+        }
+        local d=${1%/}
+        [[ ${d:t} == *_<-> && -f "${d:h}/${d:t}.avif" ]]
+        return $? ;;
+      dims)
+        local f=$1 out w h
+        if (( $+commands[ffprobe] )); then
+          out=$(ffprobe -v error -select_streams v:0 -show_entries stream=width,height \
+                  -of csv=p=0:s=x -i "$f" 2>/dev/null)
+          out=${out%%$'\n'*}; out=${out%%,*}
+          [[ $out == <->x<-> && $out != 0x0 ]] && { print -r -- "$out"; return 0 }
+        fi
+        if (( $+commands[sips] )); then
+          out=$(sips -g pixelWidth -g pixelHeight "$f" 2>/dev/null)
+          w=${${(M)${(f)out}:#*pixelWidth:*}##*: }
+          h=${${(M)${(f)out}:#*pixelHeight:*}##*: }
+          [[ $w == <-> && $h == <-> ]] && { print -r -- "${w}x${h}"; return 0 }
+        fi
+        return 1 ;;
+      fps)
+        comment(){
+          :
+          # No snapping here, unlike the GIF side. GIF stores a per-frame delay
+          # in whole centiseconds, so 30fps becomes an alternating 3cs/4cs
+          # stutter unless the rate is snapped. AVIF is ISOBMFF: timing is a
+          # timescale plus per-sample durations, so 30000/1001 is expressible
+          # exactly and there is nothing to round. Just validate and pass through.
+        }
+        local f=$1
+        [[ $f == <->(|/<->) || $f == <->.<-> ]] || {
+          print -u2 -- "!! bad frame rate: $f"; return 1 }
+        print -r -- "$f"
+        return 0 ;;
+      nframes)
+        comment(){
+          :
+          # bytes ~= frames * k * megapixels, so frames = target / (k * mpx).
+        }
+        awk -v t="$1" -v k="$2" -v m="$3" 'BEGIN{
+              d = k * m; if (d <= 0) { print 1; exit }
+              n = int(t / d); print (n < 1 ? 1 : n) }'
+        return 0 ;;
+      loginit)
+        mkdir -p "$AB_LOG_DIR/runs" || return 1
+        [[ -s $AB_HISTORY ]] || print -r -- "$AB_HDR" > "$AB_HISTORY"
+        return 0 ;;
+      log)
+        comment(){
+          :
+          # log <dir> <batch> <w> <h> <ext> <fps> <enc> <preset> <crf>
+          #     <frames> <bytes> <attempts> <status>
+          #   Derives bytes-per-frame and k (bytes per frame per megapixel). k is
+          #   the only number the predictor reads back — it is what makes a
+          #   1920x1080 dir and a 480x480 dir comparable.
+        }
+        local dir=$1 batch=$2 w=$3 h=$4 ext=$5 fps=$6 enc=$7 preset=$8 crf=$9
+        local frames=${10} bytes=${11} attempts=${12} st=${13}
+        local mpx bpf kk ts
+        mpx=$(awk -v w=$w -v h=$h 'BEGIN{printf "%.6f", w*h/1000000.0}')
+        bpf=$(awk -v b=$bytes -v n=$frames 'BEGIN{printf "%.1f", (n>0? b/n : 0)}')
+        kk=$(awk -v b=$bpf -v m=$mpx 'BEGIN{printf "%.1f", (m>0? b/m : 0)}')
+        ts=$(date +%Y-%m-%dT%H:%M:%S)
+        comment(){
+          :
+          # printf, NOT print -r: -r is exactly the flag that stops \t being an
+          # escape, so print -r wrote the rows with literal backslash-t and
+          # awk -F'\t' saw one field per line. Every lookup came back empty and
+          # every run silently used the cold-start guess.
+        }
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+          "$ts" "$dir" "$batch" "$w" "$h" "$mpx" "$ext" "$fps" "$enc" "$preset" \
+          "$crf" "$frames" "$bytes" "$bpf" "$kk" "$attempts" "$st" >> "$AB_HISTORY"
+        typeset -g _ab_last_k=$kk
+        return 0 ;;
+      med)
+        comment(){
+          :
+          # med <n> [n ...] -> the median. Used for the in-run estimate, where
+          # every encode attempt is an observation worth keeping.
+        }
+        local -a v
+        v=( ${(f)"$(print -l -- "$@" | sort -n)"} )
+        (( ${#v} )) || return 1
+        print -r -- "${v[$(( (${#v} + 1) / 2 ))]}"
+        return 0 ;;
+      k)
+        comment(){
+          :
+          # Median k over the most recent AB_HISTORY_WINDOW rows with the SAME
+          # encoder settings, narrowest evidence first:
+          #   this dir  -> same source material, by far the best predictor
+          #   same WxH  -> k is per-megapixel, but content at one size still
+          #                behaves more like itself than like anything else
+          #   global    -> anything with these encoder settings
+          #   default   -> the cold-start guess
+          # Median, not mean, so one pathological batch can't drag the estimate.
+          # Prints "<k> <source>" on one line: a global set here would be lost,
+          # since callers read this through $( ) and that is a subshell.
+        }
+        local dirkey=$1 enc=$2 crf=$3 w=${4:-} h=${5:-} sc kk="" src=""
+        for sc in dir dims global; do
+          local -a ks
+          ks=( ${(f)"$(awk -F'\t' -v dk="$dirkey" -v c="$enc" -v l="$crf" \
+                            -v sc="$sc" -v w="$w" -v h="$h" '
+                NR == 1                  { next }
+                $17 != "ok"              { next }
+                $9  != c                 { next }
+                $11 != l                 { next }
+                sc == "dir"  && $2 != dk { next }
+                sc == "dims" && (w == "" || $4 != w || $5 != h) { next }
+                $15 + 0 <= 0             { next }
+                                         { print $15 }
+              ' "$AB_HISTORY" 2>/dev/null | tail -n ${AB_HISTORY_WINDOW:-40} | sort -n)"} )
+          if (( ${#ks} )); then
+            kk=${ks[$(( (${#ks} + 1) / 2 ))]}
+            case $sc in
+              dir)    src="this dir, ${#ks} row(s)" ;;
+              dims)   src="${w}x${h} elsewhere, ${#ks} row(s)" ;;
+              global) src="global history, ${#ks} row(s)" ;;
+            esac
+            break
+          fi
+        done
+        [[ -z $kk ]] && { kk=${AB_K_DEFAULT:-15000}; src="built-in default" }
+        print -r -- "$kk $src"
+        return 0 ;;
+      stats)
+        [[ -r $AB_HISTORY ]] || { print -u2 -- "!! no history yet: $AB_HISTORY"; return 1 }
+        local dirkey=""
+        [[ -n $1 ]] && dirkey=${1:A}
+        awk -F'\t' -v dk="$dirkey" '
+          NR == 1 { printf "%-19s %-7s %6s %10s %9s %10s  %s\n",
+                           "when","batch","frames","size(MB)","k","dims","dir"; next }
+          dk != "" && $2 != dk { next }
+          { printf "%-19s %-7s %6s %10.2f %9.0f %10s  %s\n",
+                   $1, $3, $12, $13/1048576, $15, $4"x"$5, $2 }
+        ' "$AB_HISTORY"
+        local n kk
+        n=$(awk -F'\t' -v dk="$dirkey" 'NR>1 && (dk=="" || $2==dk){c++} END{print c+0}' "$AB_HISTORY")
+        print -r -- ""
+        print -r -- ":: $n row(s)"
+        kk=$(_ab k "${dirkey:-/nowhere}" "${AB_ENC:-libsvtav1}" "${AB_CRF:-30}")
+        print -r -- ":: k in use: ${kk%% *} bytes/frame/MP  (from: ${kk#* })"
+        return 0 ;;      *)
+        print -u2 -- "_gb: unknown op: $op"
+        return 2 ;;
+    esac
+  }
+  avifle(){
+    comment(){
+      :
+      # avifle [dir] [fps] — batch ONE dir. rc 3 means "nothing to do here",
+      # which the sweep reports as a skip rather than a failure; rc 1 stays
+      # reserved for something actually going wrong.
+        # NOTE on variable names: zsh reserves `status` (it is an alias for $?),
+      # so the per-batch outcome is `st`. Assigning to a read-only kills the
+      # function mid-loop, which looks exactly like "it only did one batch".
+    }
+    emulate -L zsh
+    setopt local_options null_glob
+    _a_probe(){
+      comment(){
+        :
+        # One representative frame, for the extension and the dimensions. Looks
+        # in the parent first, then inside batch dirs — so a run interrupted
+        # after everything had already moved out can still start up.
+      }
+      local d=${1%/}
+      local -a f
+      f=( $d/frame_<->.(png|jpeg|jpg|PNG|JPEG|JPG)(N.n) )
+      (( ${#f} )) || f=( $d/*_<->/frame_<->.(png|jpeg|jpg|PNG|JPEG|JPG)(N.n) )
+      (( ${#f} )) || { print -u2 -- "!! no frame_<num>.(png|jpeg) under $d"; return 1 }
+      typeset -g _a_ext=${f[1]:e}
+      typeset -g _a_frame=${f[1]}
+      return 0
+    }
+    _a_next(){
+      comment(){
+        :
+        # An unfinished batch (dir has frames, avif missing) wins — that is an
+        # interrupted run, and its frames are already out of the parent, so
+        # starting a fresh batch would strand them. Otherwise highest existing
+        # <base>_<N> plus one, never restarting at 1 over finished work.
+      }
+      local d=$1 outdir=$2 base=$3 f n
+      local -i i=1 j=0
+      for f in $outdir/${base}_<->.avif(N) $d/${base}_<->(N/); do
+        n=${${f:t:r}##${base}_}
+        [[ $n == <-> ]] || continue
+        (( n >= i )) && (( i = n + 1 ))
+      done
+      for (( j = 1; j < i; j++ )); do
+        [[ -d $d/${base}_${j} && ! -f $outdir/${base}_${j}.avif ]] || continue
+        local -a leftover
+        leftover=( $d/${base}_${j}/frame_<->.*(N) )
+        (( ${#leftover} )) && { print -r -- $j; return 0 }
+      done
+      print -r -- $i
+      return 0
+    }
+    _a_resize(){
+      comment(){
+        :
+        # _a_resize <parent> <bdir> <n> -> _a_have
+        #   Makes <bdir> hold exactly n frames by MOVING them in from the parent
+        #   or back out to it, then rebuilds <bdir>/.seq/frame_%06d.<ext> as
+        #   relative symlinks for ffmpeg.
+        #   Growing takes the lowest-numbered frames left in the parent;
+        #   shrinking returns the highest-numbered ones in the batch. Both lists
+        #   are numeric-sorted, so a batch is always a contiguous run and the
+        #   parent always holds the tail.
+        #   Original names are kept: the batch dir is the only copy, renumbering
+        #   would destroy the record of which frames these were, and unavifle
+        #   needs them to put everything back.
+      }
+      local d=$1 bdir=$2
+      local -i n=$3 i=0 kk=0
+      mkdir -p "$bdir/.seq" || return 1
+      local -a have pool
+      have=( $bdir/frame_<->.$_a_ext(N.n) )
+      pool=( $d/frame_<->.$_a_ext(N.n) )
+      if (( ${#have} < n )); then
+        local -i need=$(( n - ${#have} ))
+        (( need > ${#pool} )) && need=${#pool}
+        for (( i = 1; i <= need; i++ )); do
+          mv "${pool[i]}" "$bdir/" || return 1
+        done
+      elif (( ${#have} > n )); then
+        for (( i = ${#have}; i > n; i-- )); do
+          mv "${have[i]}" "$d/" || return 1
+        done
+      fi
+      have=( $bdir/frame_<->.$_a_ext(N.n) )
+      rm -f $bdir/.seq/frame_<->.*(N)
+      for (( i = 1; i <= ${#have}; i++ )); do
+        (( kk++ ))
+        ln -sf "../${have[i]:t}" "$(printf "%s/frame_%06d.%s" "$bdir/.seq" $kk "$_a_ext")" || return 1
+      done
+      typeset -g _a_have=${#have}
+      return 0
+    }
+    _a_encode(){
+      comment(){
+        :
+        # AV1 in an ISOBMFF container. No palette pass and no gifsicle: AV1 has
+        # real inter-frame prediction, which is the whole reason this format is
+        # several times smaller than the equivalent GIF, and there is no
+        # post-encode optimiser to run — the size you measure is the size you
+        # ship, so the measurement calibrates k directly.
+        # libsvtav1 when the build has it (much faster), libaom-av1 otherwise.
+        # -g is pinned to AB_GOP: keyframe interval moves the byte count, so
+        # letting it vary would make every logged k incomparable.
+        # -nostdin so ffmpeg can't eat the terminal's stdin inside the loop.
+      }
+      local bdir=$1 out=$2 fps=$3 enc=$4 preset=$5 crf=$6
+      local -a eopts
+      if [[ $enc == libsvtav1 ]]; then
+        eopts=( -preset $preset )
+      else
+        eopts=( -cpu-used ${AB_CPU_USED:-6} -row-mt 1 )
+      fi
+      ffmpeg -v error -nostdin -y -framerate "$fps" -start_number 1 \
+        -i "$bdir/.seq/frame_%06d.$_a_ext" \
+        -c:v $enc -crf $crf $eopts -g ${AB_GOP:-120} \
+        -pix_fmt ${AB_PIXFMT:-yuv420p} -an "$out" || return 1
+      [[ -s $out ]] || return 1
+      return 0
+    }
+    main_exec(){
+      local d fps=$2
+      d=$(_ab ask "$1") || return 1
+      (( $+commands[ffmpeg] )) || { print -u2 -- "!! ffmpeg not in PATH"; return 1 }
+      if _ab isbatch "$d"; then
+        print -u2 -- ":: $d is a finished batch dir — skipping"
+        return 3
+      fi
+      _ab loginit || return 1
+      _a_probe "$d" || return 3
+      local base=$(_ab base "$d") dirkey=${d:A}
+      local outdir=${AB_OUT_DIR:-$d}
+      mkdir -p "$outdir" || return 1
+      typeset -g _ab_runlog="$AB_LOG_DIR/runs/$(date +%Y%m%d-%H%M%S)_${base}.log"
+      : > "$_ab_runlog"
+      local dims iw ih mpx
+      dims=$(_ab dims "$_a_frame") || {
+        print -u2 -- "!! couldn't read dimensions from $_a_frame"; return 1 }
+      iw=${dims%x*}; ih=${dims#*x}
+      mpx=$(awk -v w=$iw -v h=$ih 'BEGIN{printf "%.6f", w*h/1000000.0}')
+      comment(){
+        :
+        # Rate precedence: the second argument, then AB_FPS, then a sibling
+        # video's native rate, then 30. AB_FPS=auto keeps the probe; any number
+        # pins it and skips the probe entirely.
+      }
+      if [[ -z $fps ]]; then
+        fps=${AB_FPS:-auto}
+        if [[ $fps == auto ]]; then
+          fps=""
+          local sib
+          for sib in $d.mp4 $d.mov $d.m4v $d.webm $d.avif $d.webp; do
+            [[ -f $sib ]] || continue
+            whence -w vfps_ >/dev/null 2>&1 && fps=$(vfps_ "$sib")
+            [[ -n $fps ]] && break
+          done
+        fi
+      fi
+      [[ -z $fps ]] && fps=30
+      fps=$(_ab fps "$fps")
+      comment(){
+        :
+        # enc / preset / crf take the slots colors / dither / lossy held on the
+        # GIF side, so the history columns and the k filter stay identical. The
+        # two that actually move the byte count — encoder and crf — are the two
+        # the lookup filters on.
+      }
+      local enc=libaom-av1 preset=${AB_PRESET:-6}
+      ffmpeg -hide_banner -encoders 2>/dev/null | grep -q libsvtav1 && enc=libsvtav1
+      local -i crf=${AB_CRF:-30}
+      local -i target=$(( AB_TARGET_MB * 1048576 ))
+      local -i min_b=$(( AB_MIN_MB * 1048576 ))
+      local -i max_b=$(( AB_MAX_MB * 1048576 ))
+      local -i accept_lo=$(( target * 90 / 100 ))
+      local -i max_attempts=${AB_MAX_ATTEMPTS:-5}
+      local k k_src
+      k=$(_ab k "$dirkey" "$enc" "$crf" "$iw" "$ih")
+      k_src=${k#* }; k=${k%% *}
+      local -i n_pred
+      n_pred=$(_ab nframes "$target" "$k" "$mpx")
+      local -a pool0 pend0
+      pool0=( $d/frame_<->.$_a_ext(N.n) )
+      pend0=( $d/${base}_<->/frame_<->.$_a_ext(N.n) )
+      local -i total0=$(( ${#pool0} + ${#pend0} ))
+      _ab say ":: $d"
+      _ab say "   frames      : ${#pool0} loose${pend0:+ + ${#pend0} in an unfinished batch}  (.$_a_ext)"
+      _ab say "   dimensions  : ${iw}x${ih}  (${mpx} MP)"
+      _ab say "   rate        : $fps  (AB_FPS=${AB_FPS}, exact — no rounding needed)"
+      _ab say "   encoder     : $enc crf=$crf preset=$preset gop=${AB_GOP:-120}"
+      _ab say "   size window : $(_ab mb $min_b)-$(_ab mb $max_b) MB, target $(_ab mb $target) MB"
+      _ab say "   k           : $k bytes/frame/MP  (from: $k_src)"
+      _ab say "   prediction  : ~$n_pred frames per batch -> ~$(( total0 / (n_pred > 0 ? n_pred : 1) + 1 )) batch(es)"
+      _ab say "   frames MOVE out of $d into each batch dir  (undo: unavifle $d)"
+      _ab say "   run log     : $_ab_runlog"
+      _ab say ""
+      if (( ${AB_DRYRUN:-0} )); then
+        _ab say ":: dry run — nothing moved, nothing encoded"
+        return 0
+      fi
+      comment(){
+        :
+        # The disk is the loop condition: every finished batch physically moves
+        # its frames out, so "are there frames left in the parent" is the same
+        # question as "is there work left". Nothing to keep in sync.
+      }
+      local -i made=0 used=0
+      local -a sum_lines _a_obs
+      _a_obs=()
+      while :; do
+        local -i batch
+        batch=$(_a_next "$d" "$outdir" "$base")
+        local bdir="$d/${base}_${batch}"
+        local -a pool have
+        pool=( $d/frame_<->.$_a_ext(N.n) )
+        have=( $bdir/frame_<->.$_a_ext(N.n) )
+        local -i avail=$(( ${#pool} + ${#have} ))
+        (( avail )) || break
+        local -i n_cur=$n_pred
+        (( n_cur > avail )) && n_cur=$avail
+        (( n_cur < 1 )) && n_cur=1
+        local try="$outdir/.${base}_${batch}.try.avif"
+        local best="$outdir/.${base}_${batch}.best.avif"
+        local final="$outdir/${base}_${batch}.avif"
+        rm -f "$try" "$best"
+        _ab say ":: batch $batch — $avail frame(s) available, starting at $n_cur"
+        local -i attempt=0 bytes=0 best_n=0 best_bytes=0
+        local -A tried
+        tried=()
+        while (( attempt < max_attempts )); do
+          (( attempt++ ))
+          tried[$n_cur]=1
+          _a_resize "$d" "$bdir" $n_cur || return 1
+          n_cur=$_a_have
+          if ! _a_encode "$bdir" "$try" "$fps" "$enc" "$preset" "$crf"; then
+            print -u2 -- "!! encode failed: $bdir  (frames are safe in that dir)"
+            return 1
+          fi
+          bytes=$(_ab bytes "$try")
+          comment(){
+            :
+            # Every attempt is a real measurement of (frames, bytes) at this
+            # size — including the rejected ones. Logging only the accepted
+            # batch threw away two to four observations per batch, which is
+            # most of the evidence the run produces.
+          }
+          _a_obs+=( $(awk -v b=$bytes -v n=$n_cur -v m=$mpx 'BEGIN{
+                        printf "%.1f", (n > 0 && m > 0 ? b/(n*m) : 0) }') )
+          _ab say "   attempt $attempt: $n_cur frames -> $(_ab mb $bytes) MB"
+          comment(){
+            :
+            # Best = the largest avif still under the ceiling. "As many frames as
+            # possible" is the point, so a bigger legal file always wins.
+          }
+          if (( bytes <= max_b && bytes > best_bytes )); then
+            best_bytes=$bytes; best_n=$n_cur
+            mv -f "$try" "$best"
+          else
+            rm -f "$try"
+          fi
+          (( bytes >= accept_lo && bytes <= max_b )) && break
+          (( bytes < accept_lo && n_cur >= avail )) && break
+          if (( bytes > max_b && n_cur <= 1 )); then
+            best_n=1
+            _a_resize "$d" "$bdir" 1 || return 1
+            _a_encode "$bdir" "$best" "$fps" "$enc" "$preset" "$crf" || return 1
+            best_bytes=$(_ab bytes "$best")
+            _ab say "   !! a single frame is already $(_ab mb $best_bytes) MB — ch_dims the source down"
+            break
+          fi
+          local -i n_new
+          n_new=$(awk -v n=$n_cur -v t=$target -v b=$bytes 'BEGIN{
+                    v = int(n * t / b + 0.5); print (v < 1 ? 1 : v) }')
+          (( n_new > avail )) && n_new=$avail
+          (( n_new == n_cur )) && (( n_new = bytes < target ? n_cur + 1 : n_cur - 1 ))
+          (( n_new < 1 )) && n_new=1
+          (( n_new > avail )) && n_new=$avail
+          if (( ${+tried[$n_new]} )); then
+            _ab say "   converged (frame count $n_new already tried)"
+            break
+          fi
+          n_cur=$n_new
+        done
+        if (( best_n == 0 )); then
+          print -u2 -- "!! batch $batch produced nothing under $(_ab mb $max_b) MB"
+          print -u2 -- "   its frames are in $bdir — unavifle $d puts them back"
+          rm -f "$best" "$try"
+          return 1
+        fi
+        _a_resize "$d" "$bdir" $best_n || return 1
+        if (( _a_have != best_n )); then
+          print -u2 -- "!! batch $batch holds $_a_have frame(s), expected $best_n — stopping"
+          return 1
+        fi
+        mv -f "$best" "$final" || return 1
+        rm -f "$try"
+        rm -rf "$bdir/.seq"
+        local st=ok
+        (( best_bytes < min_b )) && st=under
+        (( best_bytes > max_b )) && st=over
+        _ab log "$dirkey" "$batch" "$iw" "$ih" "$_a_ext" "$fps" "$enc" \
+                "$preset" "$crf" "$best_n" "$best_bytes" "$attempt" "$st"
+        _ab say ":: batch $batch done: $best_n frames -> ${final:t}  $(_ab mb $best_bytes) MB  [$st, $attempt encode(s)]"
+        sum_lines+=( "  ${base}_${batch}  $(printf '%5d' $best_n) frames  $(printf '%6s' $(_ab mb $best_bytes)) MB" )
+        comment(){
+          :
+          # Re-estimate off the median of EVERY observation this run — attempts
+          # included — rather than the single last batch. One odd batch (a hard
+          # cut, a flash frame) shouldn't yank the next prediction around, and
+          # the median of a dozen in-run observations beats the history median
+          # because it is this exact material at this exact size.
+        }
+        if (( ${#_a_obs} )); then
+          k=$(_ab med "${_a_obs[@]}")
+          n_pred=$(_ab nframes "$target" "$k" "$mpx")
+          (( n_pred < 1 )) && n_pred=1
+          _ab say "   k -> $k bytes/frame/MP from ${#_a_obs} observation(s); next batch starts at $n_pred"
+        fi
+        (( made++ ))
+        (( used += best_n ))
+        local -a still
+        still=( $d/frame_<->.$_a_ext(N) )
+        _ab say "   $d has ${#still} loose frame(s) left"
+        _ab say ""
+      done
+      _ab say ":: done — $made avif(s), $used frame(s) consumed"
+      local l
+      for l in "${sum_lines[@]}"; do _ab say "$l"; done
+      local -a leftover
+      leftover=( $d/frame_<->.*(N) )
+      (( ${#leftover} )) && _ab say ":: $d still holds ${#leftover} frame(s) with a different extension than .$_a_ext"
+      _ab say ":: k is now $k bytes/frame/MP for ${iw}x${ih} at these settings"
+      _ab say ":: history: $AB_HISTORY"
+      return 0
+    }
+    main_exec "$@"
+  }
+  unavifle(){
+    comment(){
+      :
+      # unavifle [-c] [dir] — put an avifled dir back the way it was.
+      #   Moves frame_<num>.* out of every <base>_<N>/ back into <dir>, drops the
+      #   .seq symlink dirs, removes the batch dirs once empty, and offers to
+      #   delete the avifs (AB_UNDO_AVIFS=delete|keep answers without asking — a
+      #   sweep over thirty dirs should not stop to ask thirty times).
+      #   Never overwrites: a frame whose name is already loose in the parent is
+      #   left in the batch dir and reported. That makes the undo safe to run
+      #   twice, and safe on a half-finished batch.
+      #   A batch dir holding anything OTHER than frames is kept, not rmdir'd —
+      #   whatever else you put in there is not ours to delete.
+      #   History rows are left alone on purpose: they are real measurements, and
+      #   discarding them would make the next run guess from scratch.
+        #   -c / --collect files <dir>/*.avif into <dir>/Avifs/ instead. That is
+      #   filing, not undoing: the batch dirs and their frames are untouched.
+      #   Run it BEFORE unavifle and the undo won't find the avifs to offer
+      #   deleting them.
+      #   rc 3 = nothing to do.
+    }
+    emulate -L zsh
+    setopt local_options null_glob
+    local mode=undo
+    [[ $1 == (-c|--collect|collect) ]] && { mode=collect; shift }
+    local d
+    d=$(_ab ask "$1") || return 1
+    local base=$(_ab base "$d")
+    local outdir=${AB_OUT_DIR:-$d}
+    local f dst
+    if [[ $mode == collect ]]; then
+      local avifdir=${2:-${AB_AVIF_DIR:-$d/Avifs}}
+      local -a avifs
+      avifs=( $d/*.avif(N) )
+      if (( ${#avifs} == 0 )); then
+        print -u2 -- ":: no avifs in $d — nothing to collect"
+        return 3
+      fi
+      mkdir -p "$avifdir" || return 1
+      local -i n=0 skipped=0
+      for f in $avifs; do
+        if [[ -e $avifdir/${f:t} ]]; then
+          print -u2 -- "!! ${f:t} already in ${avifdir:t}/ — skipped"
+          (( skipped++ ))
+          continue
+        fi
+        mv "$f" "$avifdir/" || return 1
+        (( n++ ))
+      done
+      print -r -- ":: moved $n avif(s) -> $avifdir"
+      (( skipped )) && print -r -- ":: $skipped skipped"
+      return 0
+    fi
+    local -a bdirs
+    bdirs=( $d/${base}_<->(N/) )
+    if (( ${#bdirs} == 0 )); then
+      print -u2 -- ":: no ${base}_<N>/ batch dirs in $d — nothing to undo"
+      return 3
+    fi
+    local -i moved=0 clash=0 gone=0 kept=0
+    local bd
+    for bd in $bdirs; do
+      rm -rf "$bd/.seq"
+      local -a fr
+      fr=( $bd/frame_<->.*(N) )
+      for f in $fr; do
+        dst="$d/${f:t}"
+        if [[ -e $dst ]]; then
+          print -u2 -- "!! ${f:t} already in ${d:t}/ — left in ${bd:t}/"
+          (( clash++ ))
+          continue
+        fi
+        mv "$f" "$dst" || return 1
+        (( moved++ ))
+      done
+      local -a rest
+      rest=( $bd/*(ND) )
+      if (( ${#rest} == 0 )); then
+        rmdir "$bd" && (( gone++ ))
+      else
+        print -u2 -- "!! ${bd:t}/ still holds ${#rest} item(s) — kept"
+        (( kept++ ))
+      fi
+    done
+    print -r -- ":: $moved frame(s) restored to $d"
+    (( clash )) && print -r -- ":: $clash name clash(es) left in place"
+    (( gone ))  && print -r -- ":: $gone batch dir(s) removed"
+    (( kept ))  && print -r -- ":: $kept batch dir(s) kept (not empty)"
+    local -a avifs
+    avifs=( $outdir/${base}_<->.avif(N) )
+    if (( ${#avifs} )); then
+      local ans=""
+      case ${(L)${AB_UNDO_AVIFS:-}} in
+        delete|rm|y|yes) ans=y ;;
+        keep|n|no)       ans=n ;;
+        *) [[ -t 0 ]] && read "ans?unavifle: also delete ${#avifs} avif(s) in ${outdir:t}/? [y/N]: " ;;
+      esac
+      if [[ $ans == [Yy]* ]]; then
+        rm -f $avifs
+        print -r -- ":: removed ${#avifs} avif(s)"
+      else
+        print -r -- ":: kept ${#avifs} avif(s)  (AB_UNDO_AVIFS=delete to stop asking)"
+      fi
+    fi
+    return 0
+  }
+  avifle_menu(){
+    comment(){
+      :
+      # The front door: verb parsing, the action picker, and the multi-dir sweep.
+      #   avifle_menu [verb] [dir ...]
+    }
+    emulate -L zsh
+    setopt local_options null_glob
+    typeset -ga _am_act=( batch predict stats undo collect )
+    typeset -ga _am_name=( avifle "predict" "stats" unavifle "collect avifs" )
+    typeset -ga _am_desc=(
+      "batch the frames dir into avifs"
+      "predict only — move nothing, encode nothing"
+      "what the history log has learned"
+      "undo — move every batch dir's frames back"
+      "file finished avifs into Avifs/"
+    )
+    _am_run(){
+      local a=$1 d=$2
+      case $a in
+        batch)   avifle "$d" ;;
+        predict) AB_DRYRUN=1 avifle "$d" ;;
+        stats)   _ab stats "$d" ;;
+        undo)    unavifle "$d" ;;
+        collect) unavifle -c "$d" ;;
+        *)       print -u2 -- "avifle_menu: unknown action: $a"; return 2 ;;
+      esac
+    }
+    _am_pick(){
+      comment(){
+        :
+        # Echoes the chosen action token on stdout; the menu itself goes to
+        # stderr, because the caller reads stdout through $( ) and a prompt
+        # written there would come back as part of the answer.
+        # One array drives both the printed list and the dispatch, so adding an
+        # action is one word appended, not a menu line plus a case arm that can
+        # drift apart. keys[(Ie)C] is the reverse subscript: index of a value, 0
+        # when absent, which is the error check for free. (e) matters — without
+        # it someone typing a glob character silently selects another entry.
+      }
+      local -a keys=( {A..Z} )
+      local what=$1 choice
+      local -i i n
+      print -u2 -r -- ""
+      print -u2 -r -- "What would you like to do${what:+ with $what}?"
+      for (( i = 1; i <= $#_am_act; i++ )); do
+        printf "  %s. %-14s %s\n" "${keys[i]}" "${_am_name[i]}" "${_am_desc[i]}" >&2
+      done
+      print -u2 -n -- "Selection: "
+      read -r choice || return 1
+      n=${keys[(Ie)${choice[1]:u}]}
+      if (( n == 0 || n > $#_am_act )); then
+        print -u2 -- "avifle: no such option: $choice"
+        return 1
+      fi
+      print -r -- "${_am_act[n]}"
+      return 0
+    }
+    _am_sweep(){
+      comment(){
+        :
+        # One action over many dirs. rc 3 from a leaf means "nothing to do" and
+        # counts as a skip; anything else nonzero is REPORTED AND STEPPED OVER,
+        # never fatal — losing dir 4 of 30 should not cost you the other 26.
+      }
+      local a=$1; shift
+      local -a dirs=()
+      local x d
+      for x in "$@"; do
+        d=$(_ab dir "$x") || continue
+        dirs+=( "$d" )
+      done
+      (( ${#dirs} )) || { print -u2 -- "!! no usable directory given"; return 1 }
+      local -i ok=0 fail=0 skip=0 i=0 rc=0
+      for d in $dirs; do
+        (( i++ ))
+        if (( ${#dirs} > 1 )); then
+          print -r -- ""
+          print -r -- "━━━ [$i/${#dirs}] ${d} ━━━"
+        fi
+        _am_run "$a" "$d"
+        rc=$?
+        case $rc in
+          0) (( ok++ )) ;;
+          3) (( skip++ )) ;;
+          *) (( fail++ )); print -u2 -- "!! ${a} failed on ${d} (rc $rc) — continuing" ;;
+        esac
+      done
+      if (( ${#dirs} > 1 )); then
+        print -r -- ""
+        print -r -- ":: ${a}: ${ok} ok, ${skip} skipped, ${fail} failed across ${#dirs} dir(s)"
+      fi
+      (( fail == 0 ))
+    }
+    _am_help(){
+      print -r -- "usage: avifle [verb] [dir ...]"
+      print -r -- ""
+      print -r -- "  avifle | batch     batch the frames dir(s) into avifs"
+      print -r -- "  unavifle | undo    move every batch dir's frames back"
+      print -r -- "  predict | dry      print the plan, move nothing, encode nothing"
+      print -r -- "  stats              what the history log has learned"
+      print -r -- "  collect | avifs     file finished avifs into <dir>/Avifs/"
+      print -r -- "  menu               pick an action interactively"
+      print -r -- ""
+      print -r -- "  no verb, no dirs -> menu"
+      print -r -- "  no verb, dirs    -> asks once which action, applies it to all"
+      print -r -- "  verb, many dirs  -> runs on each:  avifle avifle *(/)"
+      print -r -- ""
+      print -r -- "  size knobs: AB_TARGET_MB=$AB_TARGET_MB  AB_MIN_MB=$AB_MIN_MB  AB_MAX_MB=$AB_MAX_MB"
+      print -r -- "  encoder   : crf=$AB_CRF  preset=$AB_PRESET  gop=$AB_GOP"
+      print -r -- "  rate      : AB_FPS=$AB_FPS"
+      return 0
+    }
+    _am_interactive(){
+      comment(){
+        :
+        # No verb and no dirs: ask for the dir, show what is in it, then pick.
+      }
+      local d a
+      d=$(_ab ask "$1") || return 1
+      local base=$(_ab base "$d")
+      local -a loose bdirs avifs
+      loose=( $d/frame_<->.*(N) )
+      bdirs=( $d/${base}_<->(N/) )
+      avifs=( $d/${base}_<->.avif(N) )
+      print -r -- ""
+      print -r -- "  ${d}"
+      print -r -- "  ${#loose} loose frame(s), ${#bdirs} batch dir(s), ${#avifs} avif(s)"
+      a=$(_am_pick) || return 1
+      print -r -- ":: running ${a} on ${d}"
+      _am_run "$a" "$d"
+    }
+    main_exec(){
+      comment(){
+        :
+        # Verb first if there is one, otherwise the args are all dirs. A bare
+        # list of dirs asks ONCE which action and applies it to every one —
+        # `avifle *(/)` shouldn't mean thirty menus, and it shouldn't silently
+        # pick the destructive action either.
+      }
+      local a=""
+      case ${(L)1} in
+        avifle|batch|b|run)     a=batch   ; shift ;;
+        unavifle|undo|u)        a=undo    ; shift ;;
+        predict|dry|dryrun|p)   a=predict ; shift ;;
+        stats|log|s)            a=stats   ; shift ;;
+        collect|avifs|c)         a=collect ; shift ;;
+        menu|m)                 a=menu    ; shift ;;
+        help|-h|--help)         _am_help   ; return 0 ;;
+      esac
+      if (( $# == 0 )); then
+        [[ -z $a || $a == menu ]] && { _am_interactive; return $? }
+        _am_run "$a" ""
+        return $?
+      fi
+      [[ $a == menu ]] && { _am_interactive "$1"; return $? }
+      if [[ -z $a ]]; then
+        local pretty="these $# dir(s)"
+        (( $# == 1 )) && pretty="${1:t}"
+        a=$(_am_pick "$pretty") || return 1
+      fi
+      _am_sweep "$a" "$@"
+    }
+    main_exec "$@"
+  }
+  avifle_menu "$@"
+}
+mp4_to_gif(){
+  comment(){
+    :
+    # ---------------------------------------------------------------------------
+    # mp4_to_gif [target_w] [target_h]        default 1080 1920
+    #
+    #   Every *.mp4 in $PWD, in three passes:
+    #     1. framify        -> <name>/frame_%06d.jpg, then the source mp4 MOVES
+    #                          into ./og_mp4s/  (_<name>.mp4 on a name clash)
+    #     2. ch_dims        -> frames scaled to FIT INSIDE the target box
+    #     3. giffle giffle -> <name>/<name>_1.gif, <name>_2.gif, ...
+    #
+    #   Three passes, not one loop: a bad probe halfway through shouldn't leave
+    #   the front of the set already gifs and the back still mp4s.
+    #
+    #   CHDIM_NOBUILD=1 is forced. giffle wants a FRAMES DIR, not a rebuilt mp4,
+    #   and rebuilding one would only be decoded again and thrown away.
+    #
+    #   The native rate is read BEFORE the mp4 moves and handed to giffle as
+    #   GB_FPS — giffle probes for a sibling video ($d.mp4) that by then is in
+    #   og_mp4s/, so it would silently fall back to its default instead.
+    #
+    #   M2G_STASH=og_mp4s   where the source mp4s go
+    #   M2G_FPS=15          pin the rate for every gif
+    #   undo:  ungiffle <dir>   puts the frames back out of the batch dirs
+    # ---------------------------------------------------------------------------
+  }
+  emulate -L zsh
+  setopt local_options null_glob
+  local tw=${1:-1080} th=${2:-1920}
+  local cpdir=${M2G_STASH:-og_mp4s}
+  local c0="${c0}" c2="${c21}"
+  local -a mp4s dirs
+  local -A fps_of
+  mp4s=( *.mp4(N.) )
+  (( ${#mp4s} )) || { print -u2 -- "!! no .mp4 files in $PWD"; return 1 }
+  (( $+commands[ffmpeg] )) || { print -u2 -- "!! ffmpeg not in PATH"; return 1 }
+
+  _m2g_stash(){
+    # <file> -> $cpdir/<file>, prefixing _ until the name is free
+    local f=$1 dst="$cpdir/${f:t}"
+    while [[ -e $dst ]]; do dst="${dst:h}/_${dst:t}"; done
+    mv -- "$f" "$dst" || return 1
+    print -r -- "$dst"
+  }
+
+  _m2g_scale(){
+    # first frame of <dir> -> the fit-inside-the-box scale factor
+    local d=$1 iw ih first
+    frame_scan_ "$d" || return 1
+    first=$(printf "%s/frame_%0${_fs_pad}d.%s" "$d" $_fs_first "$_fs_ext")
+    IFS=, read -r iw ih <<< "$(ffprobe -v error -select_streams v:0 \
+          -show_entries stream=width,height -of csv=p=0 "$first")"
+    [[ $iw == <-> && $ih == <-> ]] || {
+      print -u2 -- "!! couldn't read dimensions from $first"; return 1 }
+    typeset -g _m2g_iw=$iw _m2g_ih=$ih
+    awk -v w=$iw -v h=$ih -v tw=$tw -v th=$th 'BEGIN{
+          s = tw/w; if (th/h < s) s = th/h; printf "%.6f", s }'
+  }
+
+  _m2g_part_one(){
+    local f d fps stashed
+    mkdir -p "$cpdir" || return 1
+    for f in "${mp4s[@]}"; do
+      d=${f:r}
+    echo "
+  \$f:     ${c21}$f${c0}
+  \$indir: ${c21}$ind${c0}
+  \$cpdir: ${c21}$cpdir${c0}
+  \$outf:  ${c21}$outf${c0}"
+      print -r -- ""
+      print -r -- "${c0}PART ONE${c0}"
+      print -r -- "  ${c0}\$f    : ${c2}${f}${c0}"
+      print -r -- "  ${c0}\$indir: ${c2}${d}${c0}"
+      print -r -- "  ${c0}\$cpdir: ${c2}${cpdir}${c0}"
+      # rate first: after the stash there is no sibling video left to probe
+      fps=$(vfps_ "$f") || fps=""
+      local -a have
+      have=( $d/frame_<->.*(N) )
+      if (( ${#have} )); then
+        print -r -- "  ${c2}$d already holds ${#have} frame(s) — skipping framify${c0}"
+      elif ! framify "$f"; then
+        print -u2 -- "!! framify failed: $f — leaving it in place"
+        continue
+      fi
+      stashed=$(_m2g_stash "$f") || { print -u2 -- "!! couldn't stash $f"; continue }
+      print -r -- "  ${c0}\$f -> ${c2}${stashed}${c0}"
+      dirs+=( "$d" )
+      [[ -n $fps ]] && fps_of[$d]=$fps
+    done
+    (( ${#dirs} )) || { print -u2 -- "!! nothing framified"; return 1 }
+    return 0
+  }
+
+  _m2g_part_two(){
+    local d s
+    for d in "${dirs[@]}"; do
+      print -r -- ""
+      print -r -- "${c0}PART TWO ${c2}${d}${c0}  (target ${tw}x${th})"
+      s=$(_m2g_scale "$d") || continue
+      print -r -- "  ${c0}current: ${c2}${_m2g_iw}x${_m2g_ih}${c0}   scale: ${c2}${s}${c0}"
+      if awk -v s=$s 'BEGIN{ exit !(s > 0.999 && s < 1.001) }'; then
+        print -r -- "  ${c2}already fits — no resize${c0}"
+        continue
+      fi
+      if awk -v s=$s 'BEGIN{ exit !(s < 1) }'; then
+        print -r -- "  ${c2}too large — scaling down${c0}"
+      else
+        print -r -- "  ${c2}too small — scaling up${c0}"
+      fi
+      CHDIM_NOBUILD=1 CHDIM_REUSE=1 ch_dims "$d" "$s" || {
+        print -u2 -- "!! ch_dims failed on $d — frames left as they are"; continue }
+      print -r -- "  ${c0}done fixing ${c2}${d}${c0}'s frame dims"
+    done
+  }
+
+  _m2g_part_three(){
+    local d fps
+    for d in "${dirs[@]}"; do
+      fps=${M2G_FPS:-${fps_of[$d]:-15}}
+      print -r -- ""
+      print -r -- "${c0}PART THREE ${c2}${d}${c0}  @ ${fps}fps"
+      GB_FPS=$fps giffle giffle "$d" || print -u2 -- "!! giffle failed on $d — continuing"
+    done
+  }
+
+  main_exec(){
+    _m2g_part_one || return 1
+    _m2g_part_two
+    _m2g_part_three
+    print -r -- ""
+    print -r -- "${c10}done — ${#dirs} dir(s) processed, sources in ${cpdir}/${c0}"
+  }
+  main_exec "$@"
+}
+newfunc(){ echo "okay its updating" ; }
+de_black(){
+  comment(){
+  # deblack.zsh — strip leading black frames from every video in the CWD.
+  #
+  # For each *.mp4 / *.mov / *.m4v:
+  #   1. dir=${f%.*};  mkdir -p $dir
+  #   2. extract frames in batches of $BATCH into $dir
+  #   3. walk the batch: delete leading black frames, stop at first non-black
+  #      - all $BATCH black  -> delete them, extract the next batch, repeat
+  #      - some black        -> delete just those, done
+  #      - none black        -> delete nothing, done
+  #   4. if anything was trimmed: extract the remaining frames and unframify
+  #      -> ${dir}_rebuilt.mp4
+  #   5. rm -rf $dir
+  #
+  # Usage:  zsh deblack.zsh            (operates on the current directory)
+  }
+  setopt null_glob err_return
+  
+  # ---------------------------------------------------------------- tunables --
+  BATCH=10            # frames probed per round
+  BLACK_THRESH=32     # a pixel counts as "dark" below this luma (0-255)
+  PBLACK_MIN=98       # % of dark pixels needed to call the whole frame black
+  MAX_PROBE=3000      # give up after this many frames (safety valve)
+  PAD=6               # zero-padding in frame_%0Nd.jpg  (6 -> 999999 frames)
+  JPEG_Q=1            # -qscale:v for extraction (1 = best)
+  CRF=18              # x264 quality for the rebuild
+  KEEP_AUDIO=1        # 1 = mux the original audio back in, time-shifted
+  REBUILD_ALWAYS=0    # 1 = re-encode even when no black frames were found
+  # ---------------------------------------------------------------------------
+  
+  FMT="frame_%0${PAD}d.jpg"
+  
+  die()  { print -u2 -- "!! $*"; }
+  info(){ print -- ":: $*"; }
+  
+  # frame_path <dir> <index>
+  frame_path(){ printf "%s/frame_%0${PAD}d.jpg" "$1" "$2"; }
+  
+  # is_black <image>  -> exit 0 if the frame is (near-)entirely black
+  is_black(){
+    local pblack
+    pblack=$(ffmpeg -v info -i "$1" \
+               -vf "blackframe=amount=0:threshold=${BLACK_THRESH}" \
+               -f null - 2>&1 | sed -n 's/.*pblack:\([0-9]*\).*/\1/p' | tail -n 1)
+    [[ -n $pblack ]] && (( pblack >= PBLACK_MIN ))
+  }
+  
+  # extract <video> <dir> <start_index0> [count]
+  #   start_index0 is 0-based (ffmpeg's frame counter n); files are written
+  #   1-based so frame n=0 lands in frame_000001.jpg.
+  extract(){
+    local vid=$1 dir=$2 n=$3 count=${4:-0} limit=()
+    (( count > 0 )) && limit=(-frames:v $count)
+    ffmpeg -v error -y -i "$vid" \
+           -vf "select=gte(n\,${n})" -vsync 0 $limit \
+           -qscale:v $JPEG_Q -start_number $((n + 1)) "$dir/$FMT"
+  }
+  
+  # ---------------------------------------------------------------------------
+  
+  for f in *.(mp4|mov|m4v|MP4|MOV|M4V); do
+    [[ $f == *_rebuilt.mp4 ]] && continue
+  
+    dir="${f%.*}"
+    info "=== $f"
+  
+    if [[ -e "${dir}_rebuilt.mp4" ]]; then
+      info "${dir}_rebuilt.mp4 already exists, skipping"
+      continue
+    fi
+  
+    mkdir -p "$dir"
+  
+    # source framerate, e.g. "30000/1001" — keep it as a fraction for ffmpeg
+    fps=$(ffprobe -v error -select_streams v:0 \
+            -show_entries stream=r_frame_rate -of csv=p=0 "$f")
+    [[ -z $fps || $fps == 0/0 ]] && fps=30
+    info "framerate: $fps"
+  
+    # ---- probe loop: find the first non-black frame ------------------------
+    n=0                # 0-based index of the first frame in this batch
+    first=0            # 1-based index of the first frame we keep
+    exhausted=0
+  
+    while (( n < MAX_PROBE )); do
+      extract "$f" "$dir" $n $BATCH
+  
+      allblack=1
+      for (( i = n + 1; i <= n + BATCH; i++ )); do
+        img=$(frame_path "$dir" $i)
+        if [[ ! -f $img ]]; then       # ran off the end of the video
+          exhausted=1
+          break
+        fi
+        if is_black "$img"; then
+          rm -f -- "$img"
+          info "  frame $i black -> dropped"
+        else
+          first=$i
+          allblack=0
+          break
+        fi
+      done
+  
+      (( allblack == 0 || exhausted == 1 )) && break
+      n=$(( n + BATCH ))               # whole batch was black, keep going
+    done
+  
+    if (( first == 0 )); then
+      die "$f: no non-black frame found (checked $n frames) — skipping"
+      rm -rf -- "$dir"
+      continue
+    fi
+  
+    info "first non-black frame: $first ($(( first - 1 )) dropped)"
+  
+    if (( first == 1 && REBUILD_ALWAYS == 0 )); then
+      info "no leading black frames — leaving $f untouched"
+      rm -rf -- "$dir"
+      continue
+    fi
+  
+    # ---- unframify: extract the rest, then rebuild -------------------------
+    info "extracting remaining frames..."
+    extract "$f" "$dir" $(( first - 1 ))
+  
+    # seconds of video that were cut, used to re-align the audio
+    offset=$(ffprobe -v error -select_streams v:0 \
+               -show_entries stream=r_frame_rate -of csv=p=0 "$f" \
+             | awk -F/ -v k=$(( first - 1 )) '{printf "%.6f", k / ($1 / ($2 ? $2 : 1))}')
+    [[ -z $offset ]] && offset=0
+  
+    info "rebuilding -> ${dir}_rebuilt.mp4  (audio offset ${offset}s)"
+  
+    if (( KEEP_AUDIO )) && ffprobe -v error -select_streams a:0 \
+          -show_entries stream=index -of csv=p=0 "$f" | grep -q .; then
+      ffmpeg -v warning -stats -y \
+        -framerate "$fps" -start_number $first -i "$dir/$FMT" \
+        -ss "$offset" -i "$f" \
+        -map 0:v:0 -map 1:a:0 -shortest \
+        -c:v libx264 -crf $CRF -pix_fmt yuv420p -c:a aac -b:a 192k \
+        "${dir}_rebuilt.mp4"
+    else
+      ffmpeg -v warning -stats -y \
+        -framerate "$fps" -start_number $first -i "$dir/$FMT" \
+        -c:v libx264 -crf $CRF -pix_fmt yuv420p \
+        "${dir}_rebuilt.mp4"
+    fi
+  
+    rm -rf -- "$dir"
+    info "done: ${dir}_rebuilt.mp4"
+  done
+}
+frame_scan_(){
+  comment(){
+    :
+    # ---------------------------------------------------------------------------
+    # frame_scan_ <dir>  — populate _fs_ext/_fs_pad/_fs_first/_fs_last/_fscount_
+    # Reads the extension, zero-padding and index range off whatever is on disk,
+    # so dirs numbered frame_000008.jpg upward work as well as frame_0001.jpg.
+    # ---------------------------------------------------------------------------   
+  }
+  emulate -L zsh
+  setopt local_options null_glob
+  local d=${1%/}
+  local -a f
+  f=( $d/frame_<->.(jpg|jpeg|png|JPG|JPEG|PNG)(N.n) )
+  (( ${#f} )) || { print -u2 -- "!! no frame_<num>.<jpg|png> files in $d"; return 1 }
+  typeset -g _fs_ext=${f[-1]:e}
+  local nfirst=${${f[1]:t:r}#frame_}
+  local nlast=${${f[-1]:t:r}#frame_}
+  typeset -g _fs_pad=${#nlast}
+  typeset -g _fs_first=$(( 10#$nfirst ))
+  typeset -g _fs_last=$(( 10#$nlast ))
+  typeset -g _fscount_=${#f}
+  # contiguous == safe to hand ffmpeg a %0Nd sequence in one pass
+  typeset -g _fs_contig=$(( _fscount_ == _fs_last - _fs_first + 1 ))
+  return 0
+}
+frame_query(){ frame_search "$@" ; }
+frame_search(){
+  emulate -L zsh
+  setopt local_options extended_glob null_glob
+  local mode="" raw="" dir_raw="" file_raw=""
+  local -a patterns=() dir_patterns=() file_patterns=()
+  local -a dirs=() files=()
+  local pat d f
+  local matched=0 failed=0
+  comment(){
+    :
+    # ---------------------------------------------------------------------------
+    # frame_search
+    #
+    # Gets dimensions from:
+    #
+    #   1. DIRECTORIES
+    #      Finds the LOWEST-numbered frame_<N>.<ext> inside each matched
+    #      directory, then sends that frame to get_dims.
+    #
+    #        shot/
+    #          frame_000008.png
+    #          frame_000009.png
+    #          frame_000010.png
+    #
+    #        → get_dims "shot/frame_000008.png"
+    #
+    #   2. FILES
+    #      Sends matching media files directly to get_dims. Therefore anything
+    #      get_dims understands can also be queried here:
+    #
+    #        mp4 m4v mov webm mkv avi
+    #        gif avif webp apng
+    #        png pnj jpg jpeg
+    #
+    #   3. BOTH
+    #      Searches directories and ordinary media files in the same call.
+    #
+    # Direct usage:
+    #   frame_search video.mp4
+    #   frame_search frames_dir
+    #   frame_search -d '*'
+    #   frame_search -d 'shot_* | clip_*'
+    #   frame_search -f '*.mp4'
+    #   frame_search -f '*.(mp4|mov|m4v)'
+    #   frame_search -f '*.mp4 | *.gif'
+    #   frame_search -b '*'
+    #
+    # With no arguments, frame_search becomes interactive:
+    #   → asks directories / files / both
+    #   → asks which glob pattern(s) to search
+    #
+    # Separate alternatives with:
+    #   |
+    #
+    # Example:
+    #   *.mp4 | *.mov | *.gif
+    # ---------------------------------------------------------------------------
+  }
+  _frame_search_split(){
+    local raw="$1"
+    local p
+    local -a split
+    split=( "${(@s:|:)raw}" )
+    for p in "${split[@]}"; do
+      p="${p##[[:space:]]##}"
+      p="${p%%[[:space:]]##}"
+      [[ -n "$p" ]] && patterns+=("$p")
+    done
+  }
+  _frame_search_collect_dirs(){
+    local pat
+    local -a hits
+    for pat in "$@"; do
+      hits=()
+      if [[ -d "$pat" ]]; then
+        hits=("$pat")
+      else
+        hits=( ${~pat}(N/) )
+      fi
+      dirs+=("${hits[@]}")
+    done
+  }
+  _frame_search_collect_files(){
+    local pat
+    local -a hits
+    for pat in "$@"; do
+      hits=()
+      if [[ -f "$pat" ]]; then
+        hits=("$pat")
+      else
+        hits=( ${~pat}(N.) )
+      fi
+      files+=("${hits[@]}")
+    done
+  }
+  _frame_search_dir(){
+    local d="${1%/}"
+    local -a frame=(
+      "$d"/frame_<->.(png|pnj|jpg|jpeg|webp|avif|gif|apng|PNG|PNJ|JPG|JPEG|WEBP|AVIF|GIF|APNG)(N.n)
+    )
+    if (( ! ${#frame} )); then
+      print -u2 -- "${c1}frame_search:${c21} no frame_<N> media found in $d${c0}"
+      return 1
+    fi
+    printf "${c12}\$d: ${c20}$d${c12}" && get_dims "${frame[1]}"
+    
+  }
+  _frame_search_file(){
+    local f="$1"
+    printf "${c12}\$f: ${c21}%s${c0}\n" "$f"
+    get_dims "$f"
+  }
+  _frame_search_interactive(){
+    echo "${c0}What would you like to search?
+  ${c12}A. ${c21}Directories
+  ${c12}B. ${c21}Files
+  ${c12}C. ${c21}Both${c0}"
+    local choice
+    read -r "choice?Selection: "
+    case "${choice:l}" in
+      a|d|dir|dirs|directory|directories)
+        mode="d"
+        ;;
+      b|f|file|files)
+        mode="f"
+        ;;
+      c|both)
+        mode="b"
+        ;;
+      *)
+        print -u2 -- "frame_search: unknown selection '$choice'"
+        return 1
+        ;;
+    esac
+    if [[ "$mode" == d ]]; then
+      echo "${c12}Directory pattern(s)${c21}
+  Examples:
+    *
+    shot_*
+    shot_* | clip_*${c0}"
+      read -r "dir_raw?Pattern [*]: "
+      dir_raw="${dir_raw:-*}"
+    elif [[ "$mode" == f ]]; then
+      echo "${c12}File/media pattern(s)${c21}
+  Examples:
+    *.mp4
+    *.(mp4|mov|m4v)
+    *.mp4 | *.gif | *.webp${c0}"
+      read -r "file_raw?Pattern [all supported media]: "
+      file_raw="${file_raw:-*.(mp4|m4v|mov|webm|mkv|avi|gif|avif|webp|apng|png|pnj|jpg|jpeg)}"
+    else
+      echo "${c12}Directory pattern(s)${c21}
+  Examples:
+    *
+    shot_*
+    shot_* | clip_*${c0}"
+      read -r "dir_raw?Directory pattern [*]: "
+      dir_raw="${dir_raw:-*}"
+      echo "${c12}File/media pattern(s)${c21}
+  Examples:
+    *.mp4
+    *.(mp4|mov|m4v)
+    *.mp4 | *.gif | *.webp${c0}"
+      read -r "file_raw?File pattern [all supported media]: "
+      file_raw="${file_raw:-*.(mp4|m4v|mov|webm|mkv|avi|gif|avif|webp|apng|png|pnj|jpg|jpeg)}"
+    fi
+  }
+  _frame_search_args(){
+    if (( $# == 0 )); then
+      _frame_search_interactive || return 1
+      return 0
+    fi
+    case "$1" in
+      -d|--dir|--dirs|--directories)
+        mode="d"
+        shift
+        ;;
+      -f|--file|--files)
+        mode="f"
+        shift
+        ;;
+      -b|--both)
+        mode="b"
+        shift
+        ;;
+      *)
+        # No explicit flag:
+        # allow frame_search foo.mp4 / frame_search foo_dir / quoted globs.
+        mode="b"
+        ;;
+    esac
+    if (( $# == 0 )); then
+      if [[ "$mode" == d ]]; then
+        read -r "dir_raw?Directory pattern [*]: "
+        dir_raw="${dir_raw:-*}"
+      elif [[ "$mode" == f ]]; then
+        read -r "file_raw?File pattern [all supported media]: "
+        file_raw="${file_raw:-*.(mp4|m4v|mov|webm|mkv|avi|gif|avif|webp|apng|png|pnj|jpg|jpeg)}"
+      else
+        _frame_search_interactive || return 1
+      fi
+      return 0
+    fi
+    # If argv already contains expanded paths, retain each argument individually.
+    # If one argument contains "|" it is parsed count()-style below.
+    if (( $# == 1 )) && [[ "$1" == *'|'* ]]; then
+      raw="$1"
+    else
+      patterns=("$@")
+    fi
+  }
+  _frame_search_prepare(){
+    if [[ "$mode" == d ]]; then
+      if [[ -n "$dir_raw" ]]; then
+        patterns=()
+        _frame_search_split "$dir_raw"
+        dir_patterns=("${patterns[@]}")
+      elif (( ${#patterns} )); then
+        dir_patterns=("${patterns[@]}")
+      elif [[ -n "$raw" ]]; then
+        patterns=()
+        _frame_search_split "$raw"
+        dir_patterns=("${patterns[@]}")
+      fi
+      _frame_search_collect_dirs "${dir_patterns[@]}"
+    elif [[ "$mode" == f ]]; then
+      if [[ -n "$file_raw" ]]; then
+        patterns=()
+        _frame_search_split "$file_raw"
+        file_patterns=("${patterns[@]}")
+      elif (( ${#patterns} )); then
+        file_patterns=("${patterns[@]}")
+      elif [[ -n "$raw" ]]; then
+        patterns=()
+        _frame_search_split "$raw"
+        file_patterns=("${patterns[@]}")
+      fi
+      _frame_search_collect_files "${file_patterns[@]}"
+    else
+      if [[ -n "$dir_raw" || -n "$file_raw" ]]; then
+        patterns=()
+        _frame_search_split "${dir_raw:-*}"
+        dir_patterns=("${patterns[@]}")
+        patterns=()
+        _frame_search_split "${file_raw:-*.(mp4|m4v|mov|webm|mkv|avi|gif|avif|webp|apng|png|pnj|jpg|jpeg)}"
+        file_patterns=("${patterns[@]}")
+      elif [[ -n "$raw" ]]; then
+        patterns=()
+        _frame_search_split "$raw"
+        dir_patterns=("${patterns[@]}")
+        file_patterns=("${patterns[@]}")
+      else
+        dir_patterns=("${patterns[@]}")
+        file_patterns=("${patterns[@]}")
+      fi
+      _frame_search_collect_dirs "${dir_patterns[@]}"
+      _frame_search_collect_files "${file_patterns[@]}"
+    fi
+  }
+  _frame_search_exec(){
+    for d in "${dirs[@]}"; do
+      (( matched++ ))
+      _frame_search_dir "$d" || (( failed++ ))
+    done
+    for f in "${files[@]}"; do
+      (( matched++ ))
+      _frame_search_file "$f" || (( failed++ ))
+    done
+    if (( matched == 0 )); then
+      print -u2 -- "${c1}frame_search: nothing matched${c0}"
+      return 1
+    fi
+  }
+  main_exec(){
+    _frame_search_args "$@" || return 1
+    _frame_search_prepare
+    _frame_search_exec
+  }
+  main_exec "$@"
+}
+split_mp4(){
+  local input="$1"
+  local segment_seconds="${2:-600}"
+  [[ -f "$input" ]] || {
+    echo "Usage: split_mp4 input.mp4 [seconds_per_part]"
+    return 1
+  }
+  command -v ffmpeg >/dev/null || {
+    echo "ffmpeg is required. Install with: brew install ffmpeg"
+    return 1
+  }
+  local base="${input:r}"
+  mkdir -p "${base}_parts"
+  ffmpeg \
+    -hide_banner \
+    -i "$input" \
+    -map 0 \
+    -c copy \
+    -f segment \
+    -segment_time "$segment_seconds" \
+    -reset_timestamps 1 \
+    "${base}_parts/${base:t}_part_%03d.mp4"
 }
